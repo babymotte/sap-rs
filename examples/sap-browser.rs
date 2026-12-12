@@ -1,3 +1,7 @@
+//! Publishes all sessions discovered via SAP to a Worterbuch server, under `discovery/sap`.
+//!
+//! Usage: `cargo run --example sap-browser -- <interface>`
+
 use miette::{IntoDiagnostic, Result};
 use sap_rs::{Event, Sap, SapConfig};
 use std::{io, time::Duration};

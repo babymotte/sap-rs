@@ -15,6 +15,36 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+//! A pure Rust implementation of the Session Announcement Protocol (SAP,
+//! [RFC 2974](https://www.rfc-editor.org/rfc/rfc2974)), built for AES67 stream discovery.
+//!
+//! [`Sap`] announces sessions on the local network and reports the sessions announced
+//! by others as [`Event`]s. It runs as a [tosub](https://crates.io/crates/tosub)
+//! subsystem on a tokio runtime. [`encode_sap`] and [`decode_sap`] give direct access to
+//! the wire format.
+//!
+//! ```no_run
+//! use miette::IntoDiagnostic;
+//! use sap_rs::{Event, Sap, SapConfig};
+//! use sdp::SessionDescription;
+//! use std::io::Cursor;
+//! use tosub::Subsystem;
+//!
+//! async fn run(subsys: Subsystem, sdp: &str) -> miette::Result<()> {
+//!     let (sap, mut events) = Sap::new(&subsys, "eth0".to_owned(), SapConfig::default()).await?;
+//!
+//!     let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).into_diagnostic()?;
+//!     sap.announce_session(sd).await?;
+//!
+//!     while let Some(event) = events.recv().await {
+//!         if let Event::SessionFound(sa) = event {
+//!             println!("found {} from {}", sa.sdp.session_name, sa.originating_source);
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! ```
+
 use config::jittered_interval;
 use error::{Error, SapResult};
 use murmur3::murmur3_32;
@@ -71,23 +101,43 @@ static HASH_SEED: LazyLock<u32> = LazyLock::new(|| {
         .as_secs() as u32
 });
 
+/// A SAP packet: a session announcement or deletion, together with its session description.
+///
+/// Use [`encode_sap`] and [`decode_sap`] to convert it to and from its wire format.
 #[derive(Debug, Clone)]
 pub struct SessionAnnouncement {
+    /// Whether this is a deletion of the session rather than an announcement (the `T` bit).
     pub deletion: bool,
+    /// Whether the payload is encrypted (the `E` bit). Encrypted packets cannot be decoded.
     pub encrypted: bool,
+    /// Whether the payload is zlib-compressed (the `C` bit). Compressed packets cannot be decoded.
     pub compressed: bool,
+    /// Identifies the announcement together with [`originating_source`](Self::originating_source).
+    /// It changes whenever the session description changes. 0 may be taken by receivers to
+    /// mean that no hash is used, so [`SessionAnnouncement::new`] never produces it.
     pub msg_id_hash: u16,
     /// Authentication data, including any padding. Its length must be a multiple of 4 bytes
     /// and at most 1020 bytes, since the header carries it as a count of 32-bit words.
+    /// It is passed through as is and never verified.
     pub auth_data: Option<Vec<u8>>,
+    /// The address of the host that sent the announcement. This need not be the address
+    /// in the session description's `o=` line.
     pub originating_source: IpAddr,
+    /// The MIME type of the payload, such as `application/sdp`. It is optional on the wire;
+    /// without one, the payload is an SDP.
     pub payload_type: Option<String>,
+    /// The announced session description. Deletions received from others may carry only
+    /// the `o=` line, in which case only [`origin`](SessionDescription::origin) is set, or no
+    /// description at all, in which case this is empty.
     pub sdp: SessionDescription,
 }
 
 impl SessionAnnouncement {
-    /// Creates an announcement of the given session. `originating_source` is the address
-    /// of the announcing host, which need not be the address in the SDP's `o=` line.
+    /// Creates an announcement of the given session, with payload type `application/sdp`
+    /// and a message id hash computed from the session description.
+    ///
+    /// `originating_source` is the address of the announcing host, which need not be the
+    /// address in the SDP's `o=` line.
     pub fn new(sdp: SessionDescription, originating_source: IpAddr) -> Self {
         Self {
             deletion: false,
@@ -144,7 +194,9 @@ pub enum Event {
     /// same source with the same `o=` identity (username, session id, address).
     /// The announcements are boxed to keep this variant as small as the others.
     SessionUpdated {
+        /// The last announcement of the session before it was modified.
         previous: Box<SessionAnnouncement>,
+        /// The announcement of the modified session.
         current: Box<SessionAnnouncement>,
     },
 }
@@ -358,6 +410,11 @@ async fn send_announcement(
     Ok(())
 }
 
+/// Announces sessions on the local network and discovers the sessions announced by others.
+///
+/// Created with [`Sap::new`]. The handle is cheap to clone, and all clones control the same
+/// announcer. When the last clone is dropped, or the subsystem it runs in shuts down, all
+/// sessions are deleted: a deletion is sent for each of them before the socket is closed.
 #[derive(Clone)]
 pub struct Sap {
     msg_tx: mpsc::Sender<Message>,
@@ -366,6 +423,21 @@ pub struct Sap {
 }
 
 impl Sap {
+    /// Starts SAP on the given network interface, in a subsystem spawned under `subsys`.
+    ///
+    /// Binds a UDP socket to port 9875 on all addresses (with `SO_REUSEADDR`, so other SAP
+    /// software on the host can do the same), and joins the SAP multicast group
+    /// `239.255.255.255` on the interface's first IPv4 address that is neither loopback
+    /// nor link-local. That address is also the originating source of all announcements.
+    ///
+    /// Returns the handle for announcing sessions and the receiver for the [`Event`]s about
+    /// sessions on the network. The receiver may be dropped if no events are needed.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidConfig`] if `config` is invalid, see [`SapConfig`]
+    /// - [`Error::NoIpAddress`] if the interface does not exist or has no suitable IPv4 address
+    /// - [`Error::IoError`] if the socket cannot be set up
     pub async fn new(
         subsys: &Subsystem,
         iface_name: String,
@@ -435,6 +507,21 @@ impl Sap {
         )
     }
 
+    /// Starts announcing a session, repeatedly at the configured interval, until it is
+    /// deleted.
+    ///
+    /// Sessions are identified by the session id in their `o=` line. If a session with the
+    /// same id is already announced, it is replaced: a deletion of the old version is sent
+    /// before the first announcement of the new one. Announcing an unchanged session again
+    /// has no effect.
+    ///
+    /// Returns once the session is scheduled for announcement; the first announcement is
+    /// sent right after.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::ShuttingDown`] if the SAP subsystem is shutting down
+    /// - [`Error::IoError`] or [`Error::RecvError`] if the SAP subsystem has already stopped
     pub async fn announce_session(&self, sd: SessionDescription) -> SapResult<()> {
         let sa = SessionAnnouncement::new(sd, self.originating_source);
         let (tx, rx) = oneshot::channel();
@@ -444,6 +531,12 @@ impl Sap {
         rx.await?
     }
 
+    /// Stops announcing the session with the given `o=` session id and sends a deletion
+    /// for it. Does nothing if no such session is announced.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IoError`] or [`Error::RecvError`] if the SAP subsystem has already stopped.
     pub async fn delete_session(&self, session_id: u64) -> SapResult<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -452,6 +545,11 @@ impl Sap {
         rx.await?
     }
 
+    /// Stops announcing all sessions and sends a deletion for each of them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IoError`] or [`Error::RecvError`] if the SAP subsystem has already stopped.
     pub async fn delete_all_sessions(&self) -> SapResult<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx.send(Message::DeleteAllSessions(tx)).await?;
@@ -509,6 +607,19 @@ impl IoLoop {
     }
 }
 
+/// Decodes a SAP packet (RFC 2974).
+///
+/// Deletions are accepted with an incomplete session description: one with just the `o=`
+/// line, or none at all. Authentication data is returned as is, without verification.
+///
+/// # Errors
+///
+/// - [`Error::MalformedPacket`] if the packet is too short or its payload cannot be split
+///   into payload type and session description
+/// - [`Error::UnsupportedVersion`] if the SAP version is not 1
+/// - [`Error::NotImplemented`] if the payload is encrypted or compressed
+/// - [`Error::UnsupportedPayloadType`] if the payload is not `application/sdp`
+/// - [`Error::SdpParseError`] if the session description is invalid
 pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
     let mut min_length = 4;
 
@@ -654,6 +765,16 @@ fn is_sdp_payload_type(payload_type: &str) -> bool {
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(DEFAULT_PAYLOAD_TYPE))
 }
 
+/// Encodes a SAP packet (RFC 2974).
+///
+/// The payload is written as is: setting [`encrypted`](SessionAnnouncement::encrypted)
+/// or [`compressed`](SessionAnnouncement::compressed) only sets the corresponding flag,
+/// it does not encrypt or compress anything.
+///
+/// # Errors
+///
+/// [`Error::InvalidAuthDataLength`] if the authentication data is not a multiple of 4 bytes
+/// long, or longer than 1020 bytes.
 pub fn encode_sap(msg: &SessionAnnouncement) -> SapResult<Vec<u8>> {
     let (a, originating_source): (u8, &[u8]) = match msg.originating_source {
         IpAddr::V4(addr) => (0, &addr.octets()),

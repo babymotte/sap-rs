@@ -1,3 +1,7 @@
+//! Announces the session description in `examples/test.sdp` until interrupted.
+//!
+//! Usage: `cargo run --example announce -- <interface>`, run from the repository root.
+
 use miette::{IntoDiagnostic, Result};
 use sap_rs::{Sap, SapConfig};
 use sdp::SessionDescription;

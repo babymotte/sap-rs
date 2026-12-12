@@ -28,6 +28,7 @@ worterbuch-client = "1.6"
 
 [lints.rust]
 unsafe_code = "forbid"
+missing_docs = "warn"
 
 [lints.clippy]
 all = "deny"
