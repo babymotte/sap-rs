@@ -19,6 +19,11 @@ runtime.
 
 ## Usage
 
+```toml
+[dependencies]
+sap-rs = "1"
+```
+
 ```rust
 use miette::IntoDiagnostic;
 use sap_rs::{Event, Sap, SapConfig};
