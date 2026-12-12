@@ -146,6 +146,11 @@ impl SapActor {
             }
         }
 
+        // the announcement subsystems are not shut down along with this one: stop them
+        // explicitly, so they send their deletions and stop announcing; the IO loop
+        // keeps running until they are done
+        self.delete_all_sessions().await?;
+
         info!("SAP actor stopped.");
 
         Ok(())
@@ -229,7 +234,10 @@ impl SapActor {
                     // TODO send announcement in according intervals
                     //
                     select! {
-                        _ = interval.tick() => tx.send(announcement.clone()).await?,
+                        _ = interval.tick() => if tx.send(announcement.clone()).await.is_err() {
+                            // IO loop is gone, nothing left to send to
+                            return Ok(());
+                        },
                         _ = s.shutdown_requested() => break,
                     }
                 }
@@ -388,7 +396,9 @@ impl IoLoop {
                     Ok(len) => match self.socket_tx.try_send(buf[..len].to_vec()) {
                         Ok(()) => (),
                         Err(TrySendError::Full(_)) => warn!("SAP actor is not keeping up, dropping received packet."),
-                        Err(TrySendError::Closed(_)) => break,
+                        // the actor is gone, but announcement subsystems may still have
+                        // deletions to send: keep going until announce_rx is closed
+                        Err(TrySendError::Closed(_)) => trace!("SAP actor stopped, discarding received packet."),
                     },
                     Err(e) => {
                         warn!("Error receiving SAP packet: {e}");
@@ -818,6 +828,98 @@ a=mediaclk:direct=0
                 assert!(matches!(event, Some(Event::SessionFound(_))));
 
                 s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn recv_sap(socket: &UdpSocket, timeout: Duration) -> Option<SessionAnnouncement> {
+        let mut buf = [0; 2048];
+        let len = tokio::time::timeout(timeout, socket.recv(&mut buf))
+            .await
+            .ok()?
+            .unwrap();
+        Some(decode_sap(&buf[..len]).unwrap())
+    }
+
+    /// Regression test: dropping the last `Sap` handle must delete all announced
+    /// sessions and stop announcing them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_sap_deletes_sessions_and_stops_announcing() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sap_addr = socket.local_addr().unwrap();
+
+                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+                sap.announce_session(sd.clone()).await.unwrap();
+
+                let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+                assert!(!announcement.deletion);
+
+                drop(sap);
+
+                let deletion = recv_sap(&peer, Duration::from_secs(1))
+                    .await
+                    .expect("no deletion was sent");
+                assert!(deletion.deletion);
+                assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
+
+                // incoming traffic after the drop must not crash anything
+                let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
+                peer.send_to(&packet, sap_addr).await.unwrap();
+
+                // longer than the 5 s announcement interval
+                assert!(
+                    recv_sap(&peer, Duration::from_secs(6)).await.is_none(),
+                    "session is still being announced"
+                );
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Regression test: on shutdown, deletions must go out even while packets
+    /// keep arriving.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_sends_deletion_under_incoming_traffic() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let flooder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sap_addr = socket.local_addr().unwrap();
+
+                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+                sap.announce_session(sd.clone()).await.unwrap();
+                let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+
+                let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
+                tokio::spawn(async move {
+                    loop {
+                        flooder.send_to(&packet, sap_addr).await.ok();
+                        tokio::task::yield_now().await;
+                    }
+                });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                s.request_global_shutdown();
+
+                let deletion = recv_sap(&peer, Duration::from_secs(1))
+                    .await
+                    .expect("no deletion was sent");
+                assert!(deletion.deletion);
+                assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
+
                 Ok::<(), miette::Report>(())
             })
             .await
