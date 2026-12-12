@@ -29,17 +29,22 @@ use std::{
 use tokio::{
     net::UdpSocket,
     select,
-    sync::{mpsc, oneshot},
+    sync::{
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
     time::interval,
 };
 use tosub::Subsystem;
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 pub mod error;
 
 const DEFAULT_PAYLOAD_TYPE: &str = "application/sdp";
 const DEFAULT_SAP_PORT: u16 = 9875;
 const DEFAULT_MULTICAST_ADDRESS: [u8; 4] = [239, 255, 255, 255];
+const EVENT_CHANNEL_CAPACITY: usize = 100;
+const SOCKET_CHANNEL_CAPACITY: usize = 100;
 
 const SAP_VERSION: u8 = 1;
 const HEADER_BIT_A: u8 = 0b0001_0000;
@@ -101,6 +106,7 @@ pub struct SapActor {
     rx: mpsc::Receiver<Vec<u8>>,
     deletion_announcements: HashMap<u64, Subsystem>,
     event_tx: mpsc::Sender<Event>,
+    dropping_events: bool,
     msg_rx: mpsc::Receiver<Message>,
     announcement_sender: mpsc::Sender<SessionAnnouncement>,
 }
@@ -127,7 +133,7 @@ impl SapActor {
                     break;
                 },
                 recv = self.rx.recv() => if let Some(data) = recv {
-                    self.forward_announcement(&data).await;
+                    self.forward_announcement(&data);
                 } else {
                     info!("Socket channel closed, shutting down SAP actor.");
                     break;
@@ -160,7 +166,9 @@ impl SapActor {
         Ok(())
     }
 
-    async fn forward_announcement(&self, buf: &[u8]) {
+    // Never awaits the event receiver: a consumer that is slow or never reads
+    // events must not stall the actor, and with it the API and outgoing announcements.
+    fn forward_announcement(&mut self, buf: &[u8]) {
         trace!("forwarding SAP message");
         match decode_sap(buf) {
             Ok(sap) => {
@@ -169,10 +177,23 @@ impl SapActor {
                 } else {
                     Event::SessionFound(sap)
                 };
-                if let Err(e) = self.event_tx.send(event).await {
-                    error!("Error forwarding SAP message error: {e}");
-                } else {
-                    trace!("SAP message forwarded");
+                match self.event_tx.try_send(event) {
+                    Ok(()) => {
+                        if self.dropping_events {
+                            info!("Event receiver caught up, forwarding SAP events again.");
+                            self.dropping_events = false;
+                        }
+                        trace!("SAP message forwarded");
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        if !self.dropping_events {
+                            warn!("Event receiver is not keeping up, dropping SAP events.");
+                            self.dropping_events = true;
+                        }
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        trace!("Event receiver was dropped, discarding SAP event.");
+                    }
                 }
             }
             Err(e) => {
@@ -274,19 +295,26 @@ impl Sap {
         iface_name: String,
     ) -> SapResult<(Self, mpsc::Receiver<Event>)> {
         let socket = create_socket(iface_name).await?;
+        let multicast_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS)),
+            DEFAULT_SAP_PORT,
+        );
 
+        Ok(Self::start(subsys, socket, multicast_addr))
+    }
+
+    fn start(
+        subsys: &Subsystem,
+        socket: UdpSocket,
+        multicast_addr: SocketAddr,
+    ) -> (Self, mpsc::Receiver<Event>) {
         let deletion_announcements = HashMap::new();
 
-        let (event_tx, event_rx) = mpsc::channel(1);
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (msg_tx, msg_rx) = mpsc::channel(100);
-        let (socket_tx, socket_rx) = mpsc::channel(100);
+        let (socket_tx, socket_rx) = mpsc::channel(SOCKET_CHANNEL_CAPACITY);
 
         subsys.spawn("sap", move |s| {
-            let multicast_addr = SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS)),
-                DEFAULT_SAP_PORT,
-            );
-
             let (announce_tx, announce_rx) = mpsc::channel(1);
 
             s.spawn("socket", move |s| {
@@ -304,6 +332,7 @@ impl Sap {
                 subsys: s,
                 deletion_announcements,
                 event_tx,
+                dropping_events: false,
                 msg_rx,
                 announcement_sender: announce_tx,
                 rx: socket_rx,
@@ -311,7 +340,7 @@ impl Sap {
             .run()
         });
 
-        Ok((Sap { msg_tx }, event_rx))
+        (Sap { msg_tx }, event_rx)
     }
 
     pub async fn announce_session(&self, sd: SessionDescription) -> SapResult<()> {
@@ -351,7 +380,12 @@ impl IoLoop {
 
         loop {
             select! {
-                len = self.socket.recv(&mut buf) => self.socket_tx.send(buf[..len?].to_vec()).await?,
+                // never await the actor here, so receiving cannot hold up sending
+                len = self.socket.recv(&mut buf) => match self.socket_tx.try_send(buf[..len?].to_vec()) {
+                    Ok(()) => (),
+                    Err(TrySendError::Full(_)) => warn!("SAP actor is not keeping up, dropping received packet."),
+                    Err(TrySendError::Closed(_)) => break,
+                },
                 recv = self.announce_rx.recv() => if let Some(announcement) = recv {
                     send_announcement(&self.socket, &self.multicast_addr, &announcement).await?
                 } else {
@@ -703,6 +737,46 @@ a=mediaclk:direct=0
 
         sa.auth_data = Some(vec![0; 1020]);
         assert_eq!(encode_sap(&sa).unwrap()[1], 255);
+    }
+
+    /// Regression test: incoming packets that nobody reads as events must not
+    /// stall the API or outgoing announcements.
+    #[tokio::test(flavor = "current_thread")]
+    async fn undrained_event_receiver_does_not_block_announcing() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sap_addr = socket.local_addr().unwrap();
+
+                // keep the event receiver alive, but never read from it
+                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+                let packet = encode_sap(&SessionAnnouncement::new(sd.clone()).unwrap()).unwrap();
+                for _ in 0..300 {
+                    peer.send_to(&packet, sap_addr).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                tokio::time::timeout(Duration::from_secs(1), sap.announce_session(sd))
+                    .await
+                    .expect("announce_session blocked")
+                    .unwrap();
+
+                let mut buf = [0; 2048];
+                let len = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+                    .await
+                    .expect("no announcement was sent")
+                    .unwrap();
+                assert!(!decode_sap(&buf[..len]).unwrap().deletion);
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
