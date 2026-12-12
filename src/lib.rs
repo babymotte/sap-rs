@@ -85,30 +85,27 @@ pub struct SessionAnnouncement {
 }
 
 impl SessionAnnouncement {
-    pub fn new(sdp: SessionDescription) -> SapResult<Self> {
-        Ok(Self {
+    /// Creates an announcement of the given session. `originating_source` is the address
+    /// of the announcing host, which need not be the address in the SDP's `o=` line.
+    pub fn new(sdp: SessionDescription, originating_source: IpAddr) -> Self {
+        Self {
             deletion: false,
             encrypted: false,
             compressed: false,
             msg_id_hash: sdp_hash(&sdp),
             auth_data: None,
-            originating_source: sdp.origin.unicast_address.parse()?,
+            originating_source,
             payload_type: Some(DEFAULT_PAYLOAD_TYPE.to_owned()),
             sdp,
-        })
+        }
     }
 
-    pub fn deletion(sdp: SessionDescription) -> SapResult<Self> {
-        Ok(Self {
+    /// Creates a deletion of the given session, see [`SessionAnnouncement::new`].
+    pub fn deletion(sdp: SessionDescription, originating_source: IpAddr) -> Self {
+        Self {
             deletion: true,
-            encrypted: false,
-            compressed: false,
-            msg_id_hash: sdp_hash(&sdp),
-            auth_data: None,
-            originating_source: sdp.origin.unicast_address.parse()?,
-            payload_type: Some(DEFAULT_PAYLOAD_TYPE.to_owned()),
-            sdp,
-        })
+            ..Self::new(sdp, originating_source)
+        }
     }
 }
 
@@ -360,6 +357,8 @@ async fn send_announcement(
 #[derive(Clone)]
 pub struct Sap {
     msg_tx: mpsc::Sender<Message>,
+    /// the address of the interface sessions are announced on
+    originating_source: IpAddr,
 }
 
 impl Sap {
@@ -369,18 +368,25 @@ impl Sap {
         config: SapConfig,
     ) -> SapResult<(Self, mpsc::Receiver<Event>)> {
         config.validate()?;
-        let socket = create_socket(iface_name).await?;
+        let (socket, iface_ip) = create_socket(iface_name).await?;
         let multicast_addr = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS)),
             DEFAULT_SAP_PORT,
         );
 
-        Ok(Self::start(subsys, socket, multicast_addr, config))
+        Ok(Self::start(
+            subsys,
+            socket,
+            IpAddr::V4(iface_ip),
+            multicast_addr,
+            config,
+        ))
     }
 
     fn start(
         subsys: &Subsystem,
         socket: UdpSocket,
+        originating_source: IpAddr,
         multicast_addr: SocketAddr,
         config: SapConfig,
     ) -> (Self, mpsc::Receiver<Event>) {
@@ -416,11 +422,17 @@ impl Sap {
             .run()
         });
 
-        (Sap { msg_tx }, event_rx)
+        (
+            Sap {
+                msg_tx,
+                originating_source,
+            },
+            event_rx,
+        )
     }
 
     pub async fn announce_session(&self, sd: SessionDescription) -> SapResult<()> {
-        let sa = SessionAnnouncement::new(sd)?;
+        let sa = SessionAnnouncement::new(sd, self.originating_source);
         let (tx, rx) = oneshot::channel();
         self.msg_tx
             .send(Message::AnnounceSession(Box::new(sa), tx))
@@ -671,10 +683,19 @@ pub fn encode_sap(msg: &SessionAnnouncement) -> SapResult<Vec<u8>> {
 }
 
 fn sdp_hash(sdp: &SessionDescription) -> u16 {
-    info!("computing message hash ...");
-    let res = murmur3_32(&mut Cursor::new(sdp.marshal()), *HASH_SEED).unwrap_or(0) as u16;
-    info!("computing message hash done");
-    res
+    trace!("computing message hash");
+    // reading from memory cannot fail
+    let hash = murmur3_32(&mut Cursor::new(sdp.marshal()), *HASH_SEED).unwrap_or_default();
+    nonzero_hash(hash)
+}
+
+/// Truncates a hash to the 16 bits of the message id hash, avoiding 0: receivers may take
+/// a zero hash to mean that none is used (RFC 2974).
+fn nonzero_hash(hash: u32) -> u16 {
+    match hash as u16 {
+        0 => 1,
+        hash => hash,
+    }
 }
 
 fn get_iface_ipv4(iface_name: &str) -> Option<Ipv4Addr> {
@@ -691,7 +712,9 @@ fn get_iface_ipv4(iface_name: &str) -> Option<Ipv4Addr> {
     None
 }
 
-async fn create_socket(iface_name: String) -> SapResult<UdpSocket> {
+/// Creates the SAP socket on the given interface and returns it along with the
+/// interface's IPv4 address.
+async fn create_socket(iface_name: String) -> SapResult<(UdpSocket, Ipv4Addr)> {
     let multicast_addr = Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS);
     let iface_ip =
         get_iface_ipv4(&iface_name).ok_or_else(|| Error::NoIpAddress(iface_name.clone()))?;
@@ -711,7 +734,7 @@ async fn create_socket(iface_name: String) -> SapResult<UdpSocket> {
 
     let socket = UdpSocket::from_std(socket.into())?;
 
-    Ok(socket)
+    Ok((socket, iface_ip))
 }
 
 #[cfg(test)]
@@ -781,13 +804,15 @@ a=mediaclk:direct=0
     }
 
     const MINIMAL_SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.1.2\r\ns=x\r\nt=0 0\r\n";
+    const TEST_SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2));
+    const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     #[test]
     fn encoded_header_has_rfc_2974_bit_layout() {
         let mut sa = SessionAnnouncement::new(
             SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap(),
-        )
-        .unwrap();
+            TEST_SOURCE,
+        );
 
         assert_eq!(encode_sap(&sa).unwrap()[0], 0b0010_0000);
 
@@ -843,8 +868,8 @@ a=mediaclk:direct=0
     fn auth_data_is_encoded_with_length_in_32_bit_words() {
         let mut sa = SessionAnnouncement::new(
             SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap(),
-        )
-        .unwrap();
+            TEST_SOURCE,
+        );
         let auth = vec![0x20, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef];
         sa.auth_data = Some(auth.clone());
 
@@ -859,8 +884,8 @@ a=mediaclk:direct=0
     fn auth_data_with_invalid_length_is_rejected() {
         let mut sa = SessionAnnouncement::new(
             SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap(),
-        )
-        .unwrap();
+            TEST_SOURCE,
+        );
 
         sa.auth_data = Some(vec![0; 5]);
         assert!(matches!(
@@ -890,11 +915,17 @@ a=mediaclk:direct=0
                 let sap_addr = socket.local_addr().unwrap();
 
                 // keep the event receiver alive, but never read from it
-                let (sap, _events) =
-                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
+                let (sap, _events) = Sap::start(
+                    &s,
+                    socket,
+                    LOCALHOST,
+                    peer.local_addr().unwrap(),
+                    SapConfig::default(),
+                );
 
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                let packet = encode_sap(&SessionAnnouncement::new(sd.clone()).unwrap()).unwrap();
+                let packet =
+                    encode_sap(&SessionAnnouncement::new(sd.clone(), TEST_SOURCE)).unwrap();
                 for _ in 0..300 {
                     peer.send_to(&packet, sap_addr).await.unwrap();
                 }
@@ -933,6 +964,7 @@ a=mediaclk:direct=0
                 let (sap, mut events) = Sap::start(
                     &s,
                     socket,
+                    LOCALHOST,
                     "[::1]:9875".parse().unwrap(),
                     SapConfig::default(),
                 );
@@ -941,7 +973,7 @@ a=mediaclk:direct=0
                 sap.announce_session(sd.clone()).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(100)).await;
 
-                let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
+                let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
                 peer.send_to(&packet, sap_addr).await.unwrap();
 
                 let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
@@ -979,7 +1011,8 @@ a=mediaclk:direct=0
                     announcement_jitter: 0.2,
                     ..Default::default()
                 };
-                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap(), config);
+                let (sap, _events) =
+                    Sap::start(&s, socket, LOCALHOST, peer.local_addr().unwrap(), config);
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd).await.unwrap();
 
@@ -1017,7 +1050,8 @@ a=mediaclk:direct=0
                     announcement_interval: Duration::from_millis(100),
                     ..Default::default()
                 };
-                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap(), config);
+                let (sap, _events) =
+                    Sap::start(&s, socket, LOCALHOST, peer.local_addr().unwrap(), config);
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd.clone()).await.unwrap();
 
@@ -1038,7 +1072,7 @@ a=mediaclk:direct=0
                 assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
 
                 // incoming traffic after the drop must not crash anything
-                let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
+                let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
                 peer.send_to(&packet, sap_addr).await.unwrap();
 
                 // several announcement intervals
@@ -1066,13 +1100,18 @@ a=mediaclk:direct=0
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sap_addr = socket.local_addr().unwrap();
 
-                let (sap, _events) =
-                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
+                let (sap, _events) = Sap::start(
+                    &s,
+                    socket,
+                    LOCALHOST,
+                    peer.local_addr().unwrap(),
+                    SapConfig::default(),
+                );
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd.clone()).await.unwrap();
                 let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
 
-                let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
+                let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
                 tokio::spawn(async move {
                     loop {
                         flooder.send_to(&packet, sap_addr).await.ok();
@@ -1159,8 +1198,13 @@ a=mediaclk:direct=0
                 let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-                let (sap, _events) =
-                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
+                let (sap, _events) = Sap::start(
+                    &s,
+                    socket,
+                    LOCALHOST,
+                    peer.local_addr().unwrap(),
+                    SapConfig::default(),
+                );
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd.clone()).await.unwrap();
                 assert!(
@@ -1197,8 +1241,13 @@ a=mediaclk:direct=0
                 let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-                let (sap, _events) =
-                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
+                let (sap, _events) = Sap::start(
+                    &s,
+                    socket,
+                    LOCALHOST,
+                    peer.local_addr().unwrap(),
+                    SapConfig::default(),
+                );
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd).await.unwrap();
                 let old = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
@@ -1280,8 +1329,13 @@ a=mediaclk:direct=0
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sap_addr = socket.local_addr().unwrap();
 
-                let (_sap, mut events) =
-                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
+                let (_sap, mut events) = Sap::start(
+                    &s,
+                    socket,
+                    LOCALHOST,
+                    peer.local_addr().unwrap(),
+                    SapConfig::default(),
+                );
 
                 // ~5 KiB, like a multi-stream AES67 description
                 let mut sdp = MINIMAL_SDP.to_owned();
@@ -1289,7 +1343,7 @@ a=mediaclk:direct=0
                     sdp.push_str(&format!("a=x-attribute-{i:03}:some value\r\n"));
                 }
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
-                let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
+                let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
                 assert!(packet.len() > 4000);
                 peer.send_to(&packet, sap_addr).await.unwrap();
 
@@ -1320,11 +1374,16 @@ a=mediaclk:direct=0
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sap_addr = socket.local_addr().unwrap();
 
-                let (_sap, mut events) =
-                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
+                let (_sap, mut events) = Sap::start(
+                    &s,
+                    socket,
+                    LOCALHOST,
+                    peer.local_addr().unwrap(),
+                    SapConfig::default(),
+                );
 
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                let mut sa = SessionAnnouncement::new(sd).unwrap();
+                let mut sa = SessionAnnouncement::new(sd, TEST_SOURCE);
                 let announcement = encode_sap(&sa).unwrap();
                 sa.deletion = true;
                 let deletion = encode_sap(&sa).unwrap();
@@ -1347,6 +1406,50 @@ a=mediaclk:direct=0
                     received,
                     [("found", sa.msg_id_hash), ("lost", sa.msg_id_hash)]
                 );
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn zero_hash_is_avoided() {
+        assert_eq!(nonzero_hash(0), 1);
+        // only the lower 16 bits are used
+        assert_eq!(nonzero_hash(0x1234_0000), 1);
+        assert_eq!(nonzero_hash(0x1234_5678), 0x5678);
+    }
+
+    /// The originating source is the announcing interface's address, whatever the SDP's
+    /// origin says: it may hold another address, or a host name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn originating_source_is_interface_address() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+                let (sap, _events) = Sap::start(
+                    &s,
+                    socket,
+                    LOCALHOST,
+                    peer.local_addr().unwrap(),
+                    SapConfig::default(),
+                );
+
+                for sdp in [
+                    MINIMAL_SDP.to_owned(),
+                    MINIMAL_SDP.replace("o=- 1 1 IN IP4 10.0.1.2", "o=- 2 1 IN IP4 sender.local"),
+                ] {
+                    let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
+                    sap.announce_session(sd).await.unwrap();
+                    let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+                    assert!(!announcement.deletion);
+                    assert_eq!(announcement.originating_source, LOCALHOST);
+                }
 
                 s.request_global_shutdown();
                 Ok::<(), miette::Report>(())

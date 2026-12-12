@@ -16,7 +16,7 @@
  */
 
 use miette::Diagnostic;
-use std::{io, net::AddrParseError};
+use std::io;
 use thiserror::Error;
 use tokio::sync::{mpsc::error::SendError, oneshot::error::RecvError};
 
@@ -24,8 +24,6 @@ use tokio::sync::{mpsc::error::SendError, oneshot::error::RecvError};
 pub enum Error {
     #[error("network io error: {0}")]
     IoError(#[from] io::Error),
-    #[error("address parse error: {0}")]
-    AddrParseError(#[from] AddrParseError),
     #[error("malformed session announement packet: {0:?}")]
     MalformedPacket(Vec<u8>),
     #[error("unsupported SAP version: {0}")]

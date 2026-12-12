@@ -186,7 +186,7 @@ mod tests {
     fn announcement(hash: u16, session_id: u64, version: u64) -> SessionAnnouncement {
         let sdp = format!("v=0\r\no=- {session_id} {version} IN IP4 10.0.1.2\r\ns=x\r\nt=0 0\r\n");
         let sdp = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
-        let mut sa = SessionAnnouncement::new(sdp).unwrap();
+        let mut sa = SessionAnnouncement::new(sdp, "10.0.1.2".parse().unwrap());
         sa.msg_id_hash = hash;
         sa
     }
