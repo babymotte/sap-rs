@@ -17,7 +17,6 @@
 
 use config::jittered_interval;
 use error::{Error, SapResult};
-use lazy_static::lazy_static;
 use murmur3::murmur3_32;
 use sdp::SessionDescription;
 use session_cache::SessionCache;
@@ -26,6 +25,7 @@ use std::{
     collections::HashMap,
     io::Cursor,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::LazyLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -38,7 +38,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval, sleep},
 };
 use tosub::Subsystem;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 mod config;
 pub mod error;
@@ -63,12 +63,13 @@ const HEADER_BIT_T: u8 = 0b0000_0100;
 const HEADER_BIT_E: u8 = 0b0000_0010;
 const HEADER_BIT_C: u8 = 0b0000_0001;
 
-lazy_static! {
-    static ref HASH_SEED: u32 = SystemTime::now()
+// a clock set before 1970 only makes the seed less random, no reason to panic
+static HASH_SEED: LazyLock<u32> = LazyLock::new(|| {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("something is wrong with the system clock")
-        .as_secs() as u32;
-}
+        .unwrap_or_default()
+        .as_secs() as u32
+});
 
 #[derive(Debug, Clone)]
 pub struct SessionAnnouncement {
@@ -133,6 +134,7 @@ struct ActiveSession {
 /// emitted on changes, not for every received announcement. If the receiver does not
 /// keep up, events are held back rather than lost: they are retried with the next
 /// announcement or expiry check.
+#[derive(Debug, Clone)]
 pub enum Event {
     /// A session was announced for the first time.
     SessionFound(SessionAnnouncement),
@@ -215,7 +217,8 @@ impl SapActor {
                 });
             }
             Err(e) => {
-                error!("error decoding SAP message: {e}");
+                // anyone on the network can send these, so they must not flood the log
+                debug!("Error decoding SAP message: {e}");
             }
         }
     }
@@ -282,7 +285,8 @@ impl SapActor {
                 Ok::<(), error::Error>(())
             },
         ) else {
-            return Ok(());
+            // the actor is shutting down, so the session would never be announced
+            return Err(Error::ShuttingDown);
         };
 
         self.active_sessions

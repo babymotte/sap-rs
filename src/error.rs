@@ -40,6 +40,8 @@ pub enum Error {
     RecvError(#[from] RecvError),
     #[error("invalid configuration: {0}")]
     InvalidConfig(&'static str),
+    #[error("SAP is shutting down")]
+    ShuttingDown,
     #[error("no IP address found for interface: {0}")]
     NoIpAddress(String),
 }
