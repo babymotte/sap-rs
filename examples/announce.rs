@@ -5,7 +5,7 @@ use std::{
     io::{self, Cursor},
     time::Duration,
 };
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main(flavor = "current_thread")]
@@ -19,7 +19,7 @@ async fn main() -> Result<()> {
         .nth(1)
         .expect("specify interface name as first argument");
 
-    tosub::build_root("sap-browser")
+    let _ = tosub::build_root("sap-browser")
         .catch_signals()
         .with_timeout(Duration::from_secs(1))
         .start(|s| run(s, iface_name))
@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run(subsys: SubsystemHandle, iface_name: String) -> Result<()> {
+async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
     let sdp = tokio::fs::read_to_string("./examples/test.sdp")
         .await
         .into_diagnostic()?;

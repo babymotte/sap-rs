@@ -2,7 +2,7 @@ use miette::{IntoDiagnostic, Result};
 use sap_rs::{Event, Sap};
 use std::{io, time::Duration};
 use tokio::select;
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{debug, warn};
 use tracing_subscriber::EnvFilter;
 use worterbuch_client::{connect_with_default_config, topic};
@@ -18,7 +18,7 @@ async fn main() -> Result<()> {
         .nth(1)
         .expect("specify interface name as first argument");
 
-    tosub::build_root("sap-browser")
+    let _ = tosub::build_root("sap-browser")
         .catch_signals()
         .with_timeout(Duration::from_secs(1))
         .start(|s| run(s, iface_name))
@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run(subsys: SubsystemHandle, iface_name: String) -> Result<()> {
+async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
     let (wb, mut on_wb_disconnect, _) = connect_with_default_config().await.into_diagnostic()?;
 
     wb.set_client_name("SAP browser").await.ok();

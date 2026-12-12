@@ -32,7 +32,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::interval,
 };
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{debug, error, info, trace};
 
 pub mod error;
@@ -89,9 +89,9 @@ impl SessionAnnouncement {
 }
 
 pub struct SapActor {
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     rx: mpsc::Receiver<Vec<u8>>,
-    deletion_announcements: HashMap<u64, SubsystemHandle>,
+    deletion_announcements: HashMap<u64, Subsystem>,
     event_tx: mpsc::Sender<Event>,
     msg_rx: mpsc::Receiver<Message>,
     announcement_sender: mpsc::Sender<SessionAnnouncement>,
@@ -189,7 +189,7 @@ impl SapActor {
 
         let tx = self.announcement_sender.clone();
 
-        let announcement = self.subsys.spawn(
+        let Some(announcement) = self.subsys.spawn(
             format!("announcement/{}", announcement.msg_id_hash),
             |s| async move {
                 let mut interval = interval(Duration::from_secs(5));
@@ -208,7 +208,9 @@ impl SapActor {
 
                 Ok::<(), error::Error>(())
             },
-        );
+        ) else {
+            return Ok(());
+        };
 
         self.deletion_announcements.insert(session_id, announcement);
 
@@ -260,7 +262,7 @@ pub struct Sap {
 
 impl Sap {
     pub async fn new(
-        subsys: &SubsystemHandle,
+        subsys: &Subsystem,
         iface_name: String,
     ) -> SapResult<(Self, mpsc::Receiver<Event>)> {
         let socket = create_socket(iface_name).await?;
@@ -329,7 +331,7 @@ impl Sap {
 }
 
 struct IoLoop {
-    s: SubsystemHandle,
+    s: Subsystem,
     socket: UdpSocket,
     multicast_addr: SocketAddr,
     socket_tx: mpsc::Sender<Vec<u8>>,
