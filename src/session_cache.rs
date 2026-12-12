@@ -1,0 +1,395 @@
+/*
+ *  Copyright (C) 2024 Michael Bachmann
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU Affero General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU Affero General Public License for more details.
+ *
+ *  You should have received a copy of the GNU Affero General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+//! Tracks the sessions announced by others, so that events are only emitted when
+//! something changes, and sessions that are no longer announced time out.
+
+use crate::{Event, SessionAnnouncement};
+use sdp::description::session::Origin;
+use std::{collections::HashMap, net::IpAddr, time::Duration};
+use tokio::time::Instant;
+
+/// A session times out after this many of its announcement intervals without an announcement.
+const SESSION_TIMEOUT_INTERVALS: u32 = 10;
+/// Lower bound for the timeout of a session whose announcement interval is known.
+///
+/// RFC 2974 uses one hour here, which is far too long for AES67 stream discovery,
+/// where senders typically announce every few seconds to a minute.
+const MIN_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout of a session that was announced only once, so its interval is not known yet (RFC 2974).
+const INITIAL_SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Shorter gaps between two announcements are not taken as the announcement interval,
+/// e.g. packets that arrive twice.
+const MIN_OBSERVED_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A session is identified by its originating source and message id hash (RFC 2974).
+type SessionKey = (IpAddr, u16);
+
+struct KnownSession {
+    announcement: SessionAnnouncement,
+    last_seen: Instant,
+    /// the longest observed gap between two announcements, robust against jitter and duplicates
+    max_interval: Option<Duration>,
+    /// a deletion was received but could not be delivered yet
+    deleted: bool,
+}
+
+impl KnownSession {
+    fn expires_at(&self) -> Instant {
+        if self.deleted {
+            return self.last_seen;
+        }
+        let timeout = match self.max_interval {
+            Some(interval) => (interval * SESSION_TIMEOUT_INTERVALS).max(MIN_SESSION_TIMEOUT),
+            None => INITIAL_SESSION_TIMEOUT,
+        };
+        self.last_seen + timeout
+    }
+
+    fn lost_event(&self) -> Event {
+        let mut announcement = self.announcement.clone();
+        announcement.deletion = true;
+        Event::SessionLost(announcement)
+    }
+}
+
+/// The cache is only updated once the events a change causes have been delivered,
+/// so it always reflects what the consumer has been told: an event that could not be
+/// delivered is retried with the next announcement or expiry check.
+#[derive(Default)]
+pub(crate) struct SessionCache {
+    sessions: HashMap<SessionKey, KnownSession>,
+}
+
+impl SessionCache {
+    /// Processes a received announcement. `deliver` is called with the events it causes,
+    /// if any, and must return whether all of them were delivered.
+    pub(crate) fn receive(
+        &mut self,
+        announcement: SessionAnnouncement,
+        now: Instant,
+        deliver: impl FnOnce(Vec<Event>) -> bool,
+    ) {
+        let key = (announcement.originating_source, announcement.msg_id_hash);
+
+        if announcement.deletion {
+            if let Some(known) = self.sessions.get_mut(&key) {
+                if deliver(vec![known.lost_event()]) {
+                    self.sessions.remove(&key);
+                } else {
+                    // retry at the next expiry check
+                    known.deleted = true;
+                }
+            }
+            return;
+        }
+
+        if let Some(known) = self.sessions.get_mut(&key) {
+            let interval = now.saturating_duration_since(known.last_seen);
+            if interval >= MIN_OBSERVED_INTERVAL {
+                known.max_interval = Some(known.max_interval.map_or(interval, |i| i.max(interval)));
+            }
+            known.last_seen = now;
+            // announced again: the consumer was never told about the deletion, so it is void
+            known.deleted = false;
+            return;
+        }
+
+        // a new hash for a session that is already known from the same source means the
+        // sender has modified it: report the old version as lost
+        let replaced = self
+            .sessions
+            .iter()
+            .find(|((source, _), known)| {
+                *source == announcement.originating_source
+                    && same_session(&known.announcement.sdp.origin, &announcement.sdp.origin)
+            })
+            .map(|(key, _)| *key);
+
+        let mut events = Vec::new();
+        if let Some(known) = replaced.and_then(|key| self.sessions.get(&key)) {
+            events.push(known.lost_event());
+        }
+        events.push(Event::SessionFound(announcement.clone()));
+
+        if deliver(events) {
+            if let Some(replaced) = replaced {
+                self.sessions.remove(&replaced);
+            }
+            self.sessions.insert(
+                key,
+                KnownSession {
+                    announcement,
+                    last_seen: now,
+                    max_interval: None,
+                    deleted: false,
+                },
+            );
+        }
+    }
+
+    /// Reports and forgets all sessions that have not been announced for too long.
+    pub(crate) fn expire(&mut self, now: Instant, mut deliver: impl FnMut(Vec<Event>) -> bool) {
+        let expired: Vec<SessionKey> = self
+            .sessions
+            .iter()
+            .filter(|(_, known)| known.expires_at() <= now)
+            .map(|(key, _)| *key)
+            .collect();
+
+        for key in expired {
+            if let Some(known) = self.sessions.get(&key)
+                && deliver(vec![known.lost_event()])
+            {
+                self.sessions.remove(&key);
+            }
+        }
+    }
+}
+
+/// Whether two origins identify the same session, possibly in different versions (RFC 4566).
+fn same_session(a: &Origin, b: &Origin) -> bool {
+    a.username == b.username
+        && a.session_id == b.session_id
+        && a.network_type == b.network_type
+        && a.address_type == b.address_type
+        && a.unicast_address == b.unicast_address
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use sdp::SessionDescription;
+    use std::io::Cursor;
+
+    fn announcement(hash: u16, session_id: u64, version: u64) -> SessionAnnouncement {
+        let sdp = format!("v=0\r\no=- {session_id} {version} IN IP4 10.0.1.2\r\ns=x\r\nt=0 0\r\n");
+        let sdp = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
+        let mut sa = SessionAnnouncement::new(sdp).unwrap();
+        sa.msg_id_hash = hash;
+        sa
+    }
+
+    fn deletion(hash: u16) -> SessionAnnouncement {
+        let mut sa = announcement(hash, 1, 1);
+        sa.deletion = true;
+        sa
+    }
+
+    /// Collects delivered events as (found, hash) pairs.
+    #[derive(Default)]
+    struct Consumer {
+        events: Vec<(bool, u16)>,
+        accept: bool,
+    }
+
+    impl Consumer {
+        fn accepting() -> Self {
+            Self {
+                events: Vec::new(),
+                accept: true,
+            }
+        }
+
+        fn deliver(&mut self, events: Vec<Event>) -> bool {
+            if self.accept {
+                for event in events {
+                    self.events.push(match event {
+                        Event::SessionFound(sa) => (true, sa.msg_id_hash),
+                        Event::SessionLost(sa) => {
+                            assert!(sa.deletion);
+                            (false, sa.msg_id_hash)
+                        }
+                    });
+                }
+            }
+            self.accept
+        }
+
+        fn take(&mut self) -> Vec<(bool, u16)> {
+            std::mem::take(&mut self.events)
+        }
+    }
+
+    const FOUND: bool = true;
+    const LOST: bool = false;
+
+    #[test]
+    fn repeated_announcement_is_reported_once() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+        let t0 = Instant::now();
+
+        for i in 0..3 {
+            cache.receive(
+                announcement(1, 1, 1),
+                t0 + Duration::from_secs(5 * i),
+                |e| consumer.deliver(e),
+            );
+        }
+
+        assert_eq!(consumer.take(), [(FOUND, 1)]);
+    }
+
+    #[test]
+    fn deletion_of_known_session_is_reported() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+        let t0 = Instant::now();
+
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+        cache.receive(deletion(1), t0, |e| consumer.deliver(e));
+        cache.receive(deletion(1), t0, |e| consumer.deliver(e));
+
+        assert_eq!(consumer.take(), [(FOUND, 1), (LOST, 1)]);
+    }
+
+    #[test]
+    fn deletion_of_unknown_session_is_ignored() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+
+        cache.receive(deletion(1), Instant::now(), |e| consumer.deliver(e));
+
+        assert!(consumer.take().is_empty());
+    }
+
+    #[test]
+    fn session_announced_once_times_out_after_an_hour() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+        let t0 = Instant::now();
+
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+        consumer.take();
+
+        cache.expire(t0 + Duration::from_secs(3599), |e| consumer.deliver(e));
+        assert!(consumer.take().is_empty());
+
+        cache.expire(t0 + Duration::from_secs(3600), |e| consumer.deliver(e));
+        assert_eq!(consumer.take(), [(LOST, 1)]);
+    }
+
+    #[test]
+    fn session_times_out_after_ten_intervals() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+        let t0 = Instant::now();
+        let last = t0 + Duration::from_secs(30);
+
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+        cache.receive(announcement(1, 1, 1), last, |e| consumer.deliver(e));
+        consumer.take();
+
+        cache.expire(last + Duration::from_secs(299), |e| consumer.deliver(e));
+        assert!(consumer.take().is_empty());
+
+        cache.expire(last + Duration::from_secs(300), |e| consumer.deliver(e));
+        assert_eq!(consumer.take(), [(LOST, 1)]);
+    }
+
+    #[test]
+    fn short_intervals_time_out_after_a_minute() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+        let t0 = Instant::now();
+        let last = t0 + Duration::from_secs(1);
+
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+        cache.receive(announcement(1, 1, 1), last, |e| consumer.deliver(e));
+        consumer.take();
+
+        cache.expire(last + Duration::from_secs(59), |e| consumer.deliver(e));
+        assert!(consumer.take().is_empty());
+
+        cache.expire(last + Duration::from_secs(60), |e| consumer.deliver(e));
+        assert_eq!(consumer.take(), [(LOST, 1)]);
+    }
+
+    #[test]
+    fn duplicate_packets_do_not_shorten_the_timeout() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+        let t0 = Instant::now();
+        let last = t0 + Duration::from_secs(300);
+
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+        cache.receive(announcement(1, 1, 1), last, |e| consumer.deliver(e));
+        cache.receive(announcement(1, 1, 1), last, |e| consumer.deliver(e));
+        consumer.take();
+
+        cache.expire(last + Duration::from_secs(2999), |e| consumer.deliver(e));
+        assert!(consumer.take().is_empty());
+    }
+
+    #[test]
+    fn modified_session_replaces_old_version() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+        let t0 = Instant::now();
+
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+        cache.receive(announcement(2, 1, 2), t0, |e| consumer.deliver(e));
+        // a different session from the same source is not a modification
+        cache.receive(announcement(3, 2, 1), t0, |e| consumer.deliver(e));
+
+        assert_eq!(
+            consumer.take(),
+            [(FOUND, 1), (LOST, 1), (FOUND, 2), (FOUND, 3)]
+        );
+
+        // the old version is gone, so it does not time out later
+        cache.expire(t0 + Duration::from_secs(3600), |e| consumer.deliver(e));
+        let mut expired = consumer.take();
+        expired.sort();
+        assert_eq!(expired, [(LOST, 2), (LOST, 3)]);
+    }
+
+    #[test]
+    fn undelivered_found_event_is_retried_with_next_announcement() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::default();
+        let t0 = Instant::now();
+
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+        consumer.accept = true;
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+
+        assert_eq!(consumer.take(), [(FOUND, 1)]);
+    }
+
+    #[test]
+    fn undelivered_lost_event_is_retried_at_next_expiry_check() {
+        let mut cache = SessionCache::default();
+        let mut consumer = Consumer::accepting();
+        let t0 = Instant::now();
+
+        cache.receive(announcement(1, 1, 1), t0, |e| consumer.deliver(e));
+        consumer.take();
+
+        consumer.accept = false;
+        cache.receive(deletion(1), t0, |e| consumer.deliver(e));
+        cache.expire(t0 + Duration::from_secs(1), |e| consumer.deliver(e));
+        consumer.accept = true;
+        cache.expire(t0 + Duration::from_secs(2), |e| consumer.deliver(e));
+        assert_eq!(consumer.take(), [(LOST, 1)]);
+
+        cache.expire(t0 + Duration::from_secs(3600), |e| consumer.deliver(e));
+        assert!(consumer.take().is_empty());
+    }
+}

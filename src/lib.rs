@@ -19,6 +19,7 @@ use error::{Error, SapResult};
 use lazy_static::lazy_static;
 use murmur3::murmur3_32;
 use sdp::SessionDescription;
+use session_cache::SessionCache;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::{
     collections::HashMap,
@@ -33,12 +34,13 @@ use tokio::{
         mpsc::{self, error::TrySendError},
         oneshot,
     },
-    time::{interval, sleep},
+    time::{Instant, MissedTickBehavior, interval, sleep},
 };
 use tosub::Subsystem;
 use tracing::{debug, error, info, trace, warn};
 
 pub mod error;
+mod session_cache;
 
 const DEFAULT_PAYLOAD_TYPE: &str = "application/sdp";
 const DEFAULT_SAP_PORT: u16 = 9875;
@@ -46,6 +48,7 @@ const DEFAULT_MULTICAST_ADDRESS: [u8; 4] = [239, 255, 255, 255];
 const EVENT_CHANNEL_CAPACITY: usize = 100;
 const SOCKET_CHANNEL_CAPACITY: usize = 100;
 const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+const SESSION_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Large enough for any UDP datagram, so packets are never truncated. RFC 2974 recommends
 /// announcements of at most 1 KiB, but multi-stream AES67 descriptions often exceed that.
 const RECV_BUFFER_SIZE: usize = 65_536;
@@ -111,6 +114,7 @@ pub struct SapActor {
     active_sessions: HashMap<u64, ActiveSession>,
     event_tx: mpsc::Sender<Event>,
     dropping_events: bool,
+    session_cache: SessionCache,
     msg_rx: mpsc::Receiver<Message>,
     announcement_sender: mpsc::Sender<SessionAnnouncement>,
 }
@@ -121,8 +125,17 @@ struct ActiveSession {
     subsys: Subsystem,
 }
 
+/// A change in the set of sessions announced on the network.
+///
+/// Sessions are identified by originating source and message id hash. Events are only
+/// emitted on changes, not for every received announcement. If the receiver does not
+/// keep up, events are held back rather than lost: they are retried with the next
+/// announcement or expiry check.
 pub enum Event {
+    /// A session was announced for the first time.
     SessionFound(SessionAnnouncement),
+    /// A session was deleted, timed out, or replaced by a modified version (which is
+    /// reported as found right after). Carries the last announcement of the session.
     SessionLost(SessionAnnouncement),
 }
 
@@ -134,6 +147,9 @@ enum Message {
 
 impl SapActor {
     async fn run(mut self) -> SapResult<()> {
+        let mut expiry_check = interval(SESSION_EXPIRY_CHECK_INTERVAL);
+        expiry_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
         loop {
             select! {
                 recv = self.msg_rx.recv() => if let Some(msg) = recv {
@@ -142,6 +158,7 @@ impl SapActor {
                     info!("Message channel closed, shutting down SAP actor.");
                     break;
                 },
+                _ = expiry_check.tick() => self.expire_sessions(),
                 recv = self.rx.recv() => if let Some(data) = recv {
                     self.forward_announcement(&data);
                 } else {
@@ -181,40 +198,24 @@ impl SapActor {
         Ok(())
     }
 
-    // Never awaits the event receiver: a consumer that is slow or never reads
-    // events must not stall the actor, and with it the API and outgoing announcements.
     fn forward_announcement(&mut self, buf: &[u8]) {
         trace!("forwarding SAP message");
         match decode_sap(buf) {
             Ok(sap) => {
-                let event = if sap.deletion {
-                    Event::SessionLost(sap)
-                } else {
-                    Event::SessionFound(sap)
-                };
-                match self.event_tx.try_send(event) {
-                    Ok(()) => {
-                        if self.dropping_events {
-                            info!("Event receiver caught up, forwarding SAP events again.");
-                            self.dropping_events = false;
-                        }
-                        trace!("SAP message forwarded");
-                    }
-                    Err(TrySendError::Full(_)) => {
-                        if !self.dropping_events {
-                            warn!("Event receiver is not keeping up, dropping SAP events.");
-                            self.dropping_events = true;
-                        }
-                    }
-                    Err(TrySendError::Closed(_)) => {
-                        trace!("Event receiver was dropped, discarding SAP event.");
-                    }
-                }
+                self.session_cache.receive(sap, Instant::now(), |events| {
+                    deliver_events(&self.event_tx, &mut self.dropping_events, events)
+                });
             }
             Err(e) => {
                 error!("error decoding SAP message: {e}");
             }
         }
+    }
+
+    fn expire_sessions(&mut self) {
+        self.session_cache.expire(Instant::now(), |events| {
+            deliver_events(&self.event_tx, &mut self.dropping_events, events)
+        });
     }
 
     async fn announce_session(&mut self, announcement: SessionAnnouncement) -> SapResult<()> {
@@ -303,6 +304,43 @@ impl SapActor {
     }
 }
 
+/// Delivers either all of the given events or none of them, without waiting: a consumer
+/// that is slow or never reads events must not stall the actor, and with it the API and
+/// outgoing announcements. Returns whether the events were delivered.
+fn deliver_events(
+    event_tx: &mpsc::Sender<Event>,
+    dropping_events: &mut bool,
+    events: Vec<Event>,
+) -> bool {
+    if event_tx.is_closed() {
+        trace!("Event receiver was dropped, discarding SAP events.");
+        return false;
+    }
+
+    // the actor is the only sender, so the capacity cannot shrink in between
+    if event_tx.capacity() < events.len() {
+        if !*dropping_events {
+            warn!("Event receiver is not keeping up, dropping SAP events.");
+            *dropping_events = true;
+        }
+        return false;
+    }
+
+    for event in events {
+        if event_tx.try_send(event).is_err() {
+            return false;
+        }
+    }
+
+    if *dropping_events {
+        info!("Event receiver caught up, forwarding SAP events again.");
+        *dropping_events = false;
+    }
+    trace!("SAP events forwarded");
+
+    true
+}
+
 async fn send_announcement(
     socket: &UdpSocket,
     multicast_addr: &SocketAddr,
@@ -365,6 +403,7 @@ impl Sap {
                 active_sessions: HashMap::new(),
                 event_tx,
                 dropping_events: false,
+                session_cache: SessionCache::default(),
                 msg_rx,
                 announcement_sender: announce_tx,
                 rx: socket_rx,
@@ -1202,6 +1241,49 @@ a=mediaclk:direct=0
                 };
                 assert_eq!(sa.sdp.attributes.len(), 150);
                 assert_eq!(sa.sdp.attributes[149].key, "x-attribute-149");
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Repeated announcements are reported once, and a deletion as lost.
+    #[tokio::test(flavor = "current_thread")]
+    async fn events_are_emitted_only_on_changes() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sap_addr = socket.local_addr().unwrap();
+
+                let (_sap, mut events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+                let mut sa = SessionAnnouncement::new(sd).unwrap();
+                let announcement = encode_sap(&sa).unwrap();
+                sa.deletion = true;
+                let deletion = encode_sap(&sa).unwrap();
+
+                for packet in [&announcement, &announcement, &announcement, &deletion] {
+                    peer.send_to(packet, sap_addr).await.unwrap();
+                }
+
+                let mut received = Vec::new();
+                while let Ok(Some(event)) =
+                    tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+                {
+                    received.push(match event {
+                        Event::SessionFound(sa) => ("found", sa.msg_id_hash),
+                        Event::SessionLost(sa) => ("lost", sa.msg_id_hash),
+                    });
+                }
+                assert_eq!(
+                    received,
+                    [("found", sa.msg_id_hash), ("lost", sa.msg_id_hash)]
+                );
 
                 s.request_global_shutdown();
                 Ok::<(), miette::Report>(())
