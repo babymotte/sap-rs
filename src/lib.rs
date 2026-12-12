@@ -454,7 +454,7 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
     }
     // TODO implement decompression
     if compressed {
-        return Err(Error::NotImplemented("encryption"));
+        return Err(Error::NotImplemented("compression"));
     }
 
     if ipv6 {
@@ -493,21 +493,17 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
         None
     };
 
-    let payload = String::from_utf8_lossy(&msg[min_length..]).to_string();
-    let split: Vec<&str> = payload.split('\0').collect();
+    let (payload_type, payload) =
+        split_payload(&msg[min_length..]).ok_or_else(|| Error::MalformedPacket(msg.to_owned()))?;
 
-    let payload_type = if split.len() >= 2 {
-        Some(split[0].to_owned())
-    } else {
-        None
-    };
+    if let Some(payload_type) = &payload_type
+        && !is_sdp_payload_type(payload_type)
+    {
+        return Err(Error::UnsupportedPayloadType(payload_type.clone()));
+    }
 
-    let payload = if split.len() == 1 {
-        split[0]
-    } else {
-        &split[1..].join("\0")
-    };
-
+    // some senders pad the payload with NUL bytes
+    let payload = payload.trim_end_matches('\0');
     let sdp = SessionDescription::unmarshal(&mut Cursor::new(payload))?;
 
     Ok(SessionAnnouncement {
@@ -520,6 +516,30 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
         payload_type,
         sdp,
     })
+}
+
+/// Splits a SAP payload into its optional payload type and the actual payload.
+///
+/// Per RFC 2974, the payload type is optional and terminated by a NUL byte. If it is
+/// missing, the payload must be an SDP, which always starts with `v=0`.
+fn split_payload(payload: &[u8]) -> Option<(Option<String>, String)> {
+    if payload.starts_with(b"v=0") {
+        return Some((None, String::from_utf8_lossy(payload).into_owned()));
+    }
+
+    let nul = payload.iter().position(|&b| b == 0)?;
+    let payload_type = std::str::from_utf8(&payload[..nul]).ok()?.to_owned();
+    let payload = String::from_utf8_lossy(&payload[nul + 1..]).into_owned();
+
+    Some((Some(payload_type), payload))
+}
+
+/// Media types are case-insensitive and may carry parameters, e.g. `application/sdp; charset=utf-8`.
+fn is_sdp_payload_type(payload_type: &str) -> bool {
+    payload_type
+        .split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(DEFAULT_PAYLOAD_TYPE))
 }
 
 pub fn encode_sap(msg: &SessionAnnouncement) -> SapResult<Vec<u8>> {
@@ -924,6 +944,60 @@ a=mediaclk:direct=0
             })
             .await
             .unwrap();
+    }
+
+    fn ipv4_packet(header: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![header, 0, 0x12, 0x34, 10, 0, 1, 2];
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn payload_without_type_and_with_nul_padding_is_decoded() {
+        let payload = [MINIMAL_SDP.as_bytes(), &[0, 0, 0]].concat();
+
+        let decoded = decode_sap(&ipv4_packet(0b0010_0000, &payload)).unwrap();
+
+        assert_eq!(decoded.payload_type, None);
+        assert_eq!(decoded.sdp.session_name, "x");
+    }
+
+    #[test]
+    fn payload_type_with_parameters_is_accepted() {
+        let payload = [b"Application/SDP; charset=utf-8\0", MINIMAL_SDP.as_bytes()].concat();
+
+        let decoded = decode_sap(&ipv4_packet(0b0010_0000, &payload)).unwrap();
+
+        assert_eq!(
+            decoded.payload_type.as_deref(),
+            Some("Application/SDP; charset=utf-8")
+        );
+    }
+
+    #[test]
+    fn non_sdp_payload_type_is_rejected() {
+        let payload = b"application/x-other\0some payload";
+
+        assert!(matches!(
+            decode_sap(&ipv4_packet(0b0010_0000, payload)),
+            Err(Error::UnsupportedPayloadType(t)) if t == "application/x-other"
+        ));
+    }
+
+    #[test]
+    fn payload_without_type_or_sdp_is_rejected() {
+        assert!(matches!(
+            decode_sap(&ipv4_packet(0b0010_0000, b"not an sdp")),
+            Err(Error::MalformedPacket(_))
+        ));
+    }
+
+    #[test]
+    fn compressed_packet_is_reported_as_unsupported_compression() {
+        assert!(matches!(
+            decode_sap(&ipv4_packet(0b0010_0001, MINIMAL_SDP.as_bytes())),
+            Err(Error::NotImplemented("compression"))
+        ));
     }
 
     #[test]

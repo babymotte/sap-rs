@@ -32,6 +32,8 @@ pub enum Error {
     UnsupportedVersion(u8),
     #[error("invalid auth data length: {0} bytes (must be a multiple of 4 and at most 1020)")]
     InvalidAuthDataLength(usize),
+    #[error("unsupported payload type: {0}")]
+    UnsupportedPayloadType(String),
     #[error("sdp parse error: {0}")]
     SdpParseError(#[from] sdp::Error),
     #[error("not implemented: {0}")]
