@@ -110,7 +110,7 @@ impl SessionAnnouncement {
     }
 }
 
-pub struct SapActor {
+struct SapActor {
     subsys: Subsystem,
     config: SapConfig,
     rx: mpsc::Receiver<Vec<u8>>,
