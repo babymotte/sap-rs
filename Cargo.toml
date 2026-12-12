@@ -10,10 +10,10 @@ keywords = ["sap", "sdp", "audio", "video"]
 categories = ["multimedia", "network-programming"]
 
 [dependencies]
-if-addrs = "0.15"
+if-addrs = "0.16"
 lazy_static = "1"
 miette = "7"
-murmur3 = "0.5"
+murmur3 = "0.6"
 sdp = "0.17"
 socket2 = "0.6"
 thiserror = "2"
