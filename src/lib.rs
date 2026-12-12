@@ -33,7 +33,7 @@ use tokio::{
         mpsc::{self, error::TrySendError},
         oneshot,
     },
-    time::interval,
+    time::{interval, sleep},
 };
 use tosub::Subsystem;
 use tracing::{debug, error, info, trace, warn};
@@ -45,6 +45,7 @@ const DEFAULT_SAP_PORT: u16 = 9875;
 const DEFAULT_MULTICAST_ADDRESS: [u8; 4] = [239, 255, 255, 255];
 const EVENT_CHANNEL_CAPACITY: usize = 100;
 const SOCKET_CHANNEL_CAPACITY: usize = 100;
+const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 const SAP_VERSION: u8 = 1;
 const HEADER_BIT_A: u8 = 0b0001_0000;
@@ -380,14 +381,26 @@ impl IoLoop {
 
         loop {
             select! {
-                // never await the actor here, so receiving cannot hold up sending
-                len = self.socket.recv(&mut buf) => match self.socket_tx.try_send(buf[..len?].to_vec()) {
-                    Ok(()) => (),
-                    Err(TrySendError::Full(_)) => warn!("SAP actor is not keeping up, dropping received packet."),
-                    Err(TrySendError::Closed(_)) => break,
+                // IO errors are logged, never returned: a transient network problem must not
+                // end the loop, which would take the whole subsystem tree down with it
+                recv = self.socket.recv(&mut buf) => match recv {
+                    // never await the actor here, so receiving cannot hold up sending
+                    Ok(len) => match self.socket_tx.try_send(buf[..len].to_vec()) {
+                        Ok(()) => (),
+                        Err(TrySendError::Full(_)) => warn!("SAP actor is not keeping up, dropping received packet."),
+                        Err(TrySendError::Closed(_)) => break,
+                    },
+                    Err(e) => {
+                        warn!("Error receiving SAP packet: {e}");
+                        // avoid spinning if the error persists
+                        sleep(RECV_ERROR_BACKOFF).await;
+                    }
                 },
                 recv = self.announce_rx.recv() => if let Some(announcement) = recv {
-                    send_announcement(&self.socket, &self.multicast_addr, &announcement).await?
+                    // a failed announcement is repeated at the next interval anyway
+                    if let Err(e) = send_announcement(&self.socket, &self.multicast_addr, &announcement).await {
+                        warn!("Error sending SAP announcement {}: {e}", announcement.msg_id_hash);
+                    }
                 } else {
                     break;
                 },
@@ -771,6 +784,38 @@ a=mediaclk:direct=0
                     .expect("no announcement was sent")
                     .unwrap();
                 assert!(!decode_sap(&buf[..len]).unwrap().deletion);
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Regression test: a failing send must neither end the IO loop nor crash the app.
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_error_does_not_end_io_loop() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sap_addr = socket.local_addr().unwrap();
+
+                // an IPv6 destination on an IPv4 socket: every send fails
+                let (sap, mut events) = Sap::start(&s, socket, "[::1]:9875".parse().unwrap());
+
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+                sap.announce_session(sd.clone()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
+                peer.send_to(&packet, sap_addr).await.unwrap();
+
+                let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                    .await
+                    .expect("IO loop stopped receiving");
+                assert!(matches!(event, Some(Event::SessionFound(_))));
 
                 s.request_global_shutdown();
                 Ok::<(), miette::Report>(())
