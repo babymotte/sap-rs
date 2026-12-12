@@ -738,9 +738,11 @@ async fn create_socket(iface_name: String) -> SapResult<(UdpSocket, Ipv4Addr)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
 
     use super::*;
+    use std::process::ExitCode;
 
     #[test]
     fn sdp_gets_hashed_correctly() {
@@ -778,29 +780,50 @@ a=ts-refclk:ptp=IEEE1588-2008:00-11-22-FF-FE-33-44-55:0
 a=mediaclk:direct=0
 ";
 
-        let sa = SessionAnnouncement {
-            auth_data: None,
-            payload_type: None,
-            compressed: false,
-            deletion: true,
-            encrypted: false,
-            msg_id_hash: 1234,
-            originating_source: "127.0.0.1".parse().unwrap(),
-            sdp: SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap(),
-        };
+        for deletion in [false, true] {
+            for payload_type in [None, Some(DEFAULT_PAYLOAD_TYPE.to_owned())] {
+                let sa = SessionAnnouncement {
+                    auth_data: None,
+                    payload_type,
+                    compressed: false,
+                    deletion,
+                    encrypted: false,
+                    msg_id_hash: 1234,
+                    originating_source: "127.0.0.1".parse().unwrap(),
+                    sdp: SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap(),
+                };
 
-        let sa_msg = encode_sap(&sa).unwrap();
+                let decoded = decode_sap(&encode_sap(&sa).unwrap()).unwrap();
 
-        let decoded = decode_sap(&sa_msg).unwrap();
+                assert_eq!(sa.auth_data, decoded.auth_data);
+                assert_eq!(sa.compressed, decoded.compressed);
+                assert_eq!(sa.deletion, decoded.deletion);
+                assert_eq!(sa.encrypted, decoded.encrypted);
+                assert_eq!(sa.msg_id_hash, decoded.msg_id_hash);
+                assert_eq!(sa.originating_source, decoded.originating_source);
+                assert_eq!(sa.payload_type, decoded.payload_type);
+                assert_eq!(decoded.sdp.marshal().replace('\r', ""), sdp);
+            }
+        }
+    }
 
-        assert_eq!(sa.auth_data, decoded.auth_data);
-        assert_eq!(sa.compressed, decoded.compressed);
-        assert_eq!(sa.deletion, decoded.deletion);
-        assert_eq!(sa.encrypted, decoded.encrypted);
-        assert_eq!(sa.msg_id_hash, decoded.msg_id_hash);
-        assert_eq!(sa.originating_source, decoded.originating_source);
-        assert_eq!(sa.payload_type, decoded.payload_type);
-        assert_eq!(sa.sdp.marshal().replace('\r', ""), sdp);
+    /// Runs a test inside a tosub root subsystem and shuts it down afterwards. Fails if
+    /// any subsystem crashed or had to be shut down forcefully.
+    async fn run_with_subsystem<F, Fut>(test: F)
+    where
+        F: FnOnce(Subsystem) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let exit_code = tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                test(s.clone()).await;
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(exit_code, ExitCode::SUCCESS);
     }
 
     const MINIMAL_SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.1.2\r\ns=x\r\nt=0 0\r\n";
@@ -907,85 +930,72 @@ a=mediaclk:direct=0
     /// stall the API or outgoing announcements.
     #[tokio::test(flavor = "current_thread")]
     async fn undrained_event_receiver_does_not_block_announcing() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let sap_addr = socket.local_addr().unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sap_addr = socket.local_addr().unwrap();
 
-                // keep the event receiver alive, but never read from it
-                let (sap, _events) = Sap::start(
-                    &s,
-                    socket,
-                    LOCALHOST,
-                    peer.local_addr().unwrap(),
-                    SapConfig::default(),
-                );
+            // keep the event receiver alive, but never read from it
+            let (sap, _events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                SapConfig::default(),
+            );
 
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                let packet =
-                    encode_sap(&SessionAnnouncement::new(sd.clone(), TEST_SOURCE)).unwrap();
-                for _ in 0..300 {
-                    peer.send_to(&packet, sap_addr).await.unwrap();
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            let packet = encode_sap(&SessionAnnouncement::new(sd.clone(), TEST_SOURCE)).unwrap();
+            for _ in 0..300 {
+                peer.send_to(&packet, sap_addr).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
 
-                tokio::time::timeout(Duration::from_secs(1), sap.announce_session(sd))
-                    .await
-                    .expect("announce_session blocked")
-                    .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), sap.announce_session(sd))
+                .await
+                .expect("announce_session blocked")
+                .unwrap();
 
-                let mut buf = [0; 2048];
-                let len = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
-                    .await
-                    .expect("no announcement was sent")
-                    .unwrap();
-                assert!(!decode_sap(&buf[..len]).unwrap().deletion);
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            let mut buf = [0; 2048];
+            let len = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+                .await
+                .expect("no announcement was sent")
+                .unwrap();
+            assert!(!decode_sap(&buf[..len]).unwrap().deletion);
+        })
+        .await;
     }
 
     /// Regression test: a failing send must neither end the IO loop nor crash the app.
     #[tokio::test(flavor = "current_thread")]
     async fn send_error_does_not_end_io_loop() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let sap_addr = socket.local_addr().unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sap_addr = socket.local_addr().unwrap();
 
-                // an IPv6 destination on an IPv4 socket: every send fails
-                let (sap, mut events) = Sap::start(
-                    &s,
-                    socket,
-                    LOCALHOST,
-                    "[::1]:9875".parse().unwrap(),
-                    SapConfig::default(),
-                );
+            // an IPv6 destination on an IPv4 socket: every send fails
+            let (sap, mut events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                "[::1]:9875".parse().unwrap(),
+                SapConfig::default(),
+            );
 
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                sap.announce_session(sd.clone()).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
 
-                let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
-                peer.send_to(&packet, sap_addr).await.unwrap();
+            let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
+            peer.send_to(&packet, sap_addr).await.unwrap();
 
-                let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
-                    .await
-                    .expect("IO loop stopped receiving");
-                assert!(matches!(event, Some(Event::SessionFound(_))));
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("IO loop stopped receiving");
+            assert!(matches!(event, Some(Event::SessionFound(_))));
+        })
+        .await;
     }
 
     async fn recv_sap(socket: &UdpSocket, timeout: Duration) -> Option<SessionAnnouncement> {
@@ -1000,138 +1010,121 @@ a=mediaclk:direct=0
     /// The configured announcement interval is used, with jitter.
     #[tokio::test(flavor = "current_thread")]
     async fn session_is_announced_at_configured_interval() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-                let config = SapConfig {
-                    announcement_interval: Duration::from_millis(100),
-                    announcement_jitter: 0.2,
-                    ..Default::default()
-                };
-                let (sap, _events) =
-                    Sap::start(&s, socket, LOCALHOST, peer.local_addr().unwrap(), config);
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                sap.announce_session(sd).await.unwrap();
+            let config = SapConfig {
+                announcement_interval: Duration::from_millis(100),
+                announcement_jitter: 0.2,
+                ..Default::default()
+            };
+            let (sap, _events) =
+                Sap::start(&s, socket, LOCALHOST, peer.local_addr().unwrap(), config);
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd).await.unwrap();
 
-                // the first announcement goes out immediately
-                recv_sap(&peer, Duration::from_millis(50)).await.unwrap();
-                let start = Instant::now();
-                for _ in 0..5 {
-                    recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
-                }
-                let elapsed = start.elapsed();
+            // the first announcement goes out immediately
+            recv_sap(&peer, Duration::from_millis(50)).await.unwrap();
+            let start = Instant::now();
+            for _ in 0..5 {
+                recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            }
+            let elapsed = start.elapsed();
 
-                // 5 intervals of 80..120 ms each, with some slack for scheduling
-                assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
-                assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            // 5 intervals of 80..120 ms each, with some slack for scheduling
+            assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+            assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
+        })
+        .await;
     }
 
     /// Regression test: dropping the last `Sap` handle must delete all announced
     /// sessions and stop announcing them.
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_sap_deletes_sessions_and_stops_announcing() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let sap_addr = socket.local_addr().unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sap_addr = socket.local_addr().unwrap();
 
-                let config = SapConfig {
-                    announcement_interval: Duration::from_millis(100),
-                    ..Default::default()
-                };
-                let (sap, _events) =
-                    Sap::start(&s, socket, LOCALHOST, peer.local_addr().unwrap(), config);
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                sap.announce_session(sd.clone()).await.unwrap();
+            let config = SapConfig {
+                announcement_interval: Duration::from_millis(100),
+                ..Default::default()
+            };
+            let (sap, _events) =
+                Sap::start(&s, socket, LOCALHOST, peer.local_addr().unwrap(), config);
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd.clone()).await.unwrap();
 
-                let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
-                assert!(!announcement.deletion);
+            let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            assert!(!announcement.deletion);
 
-                drop(sap);
+            drop(sap);
 
-                // announcements sent before the drop may still be in flight
-                let deletion = loop {
-                    let packet = recv_sap(&peer, Duration::from_secs(1))
-                        .await
-                        .expect("no deletion was sent");
-                    if packet.deletion {
-                        break packet;
-                    }
-                };
-                assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
+            // announcements sent before the drop may still be in flight
+            let deletion = loop {
+                let packet = recv_sap(&peer, Duration::from_secs(1))
+                    .await
+                    .expect("no deletion was sent");
+                if packet.deletion {
+                    break packet;
+                }
+            };
+            assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
 
-                // incoming traffic after the drop must not crash anything
-                let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
-                peer.send_to(&packet, sap_addr).await.unwrap();
+            // incoming traffic after the drop must not crash anything
+            let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
+            peer.send_to(&packet, sap_addr).await.unwrap();
 
-                // several announcement intervals
-                assert!(
-                    recv_sap(&peer, Duration::from_millis(500)).await.is_none(),
-                    "session is still being announced"
-                );
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            // several announcement intervals
+            assert!(
+                recv_sap(&peer, Duration::from_millis(500)).await.is_none(),
+                "session is still being announced"
+            );
+        })
+        .await;
     }
 
     /// Regression test: on shutdown, deletions must go out even while packets
     /// keep arriving.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_sends_deletion_under_incoming_traffic() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let flooder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let sap_addr = socket.local_addr().unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let flooder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sap_addr = socket.local_addr().unwrap();
 
-                let (sap, _events) = Sap::start(
-                    &s,
-                    socket,
-                    LOCALHOST,
-                    peer.local_addr().unwrap(),
-                    SapConfig::default(),
-                );
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                sap.announce_session(sd.clone()).await.unwrap();
-                let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            let (sap, _events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                SapConfig::default(),
+            );
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd.clone()).await.unwrap();
+            let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
 
-                let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
-                tokio::spawn(async move {
-                    loop {
-                        flooder.send_to(&packet, sap_addr).await.ok();
-                        tokio::task::yield_now().await;
-                    }
-                });
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
+            tokio::spawn(async move {
+                loop {
+                    flooder.send_to(&packet, sap_addr).await.ok();
+                    tokio::task::yield_now().await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
 
-                s.request_global_shutdown();
+            s.request_global_shutdown();
 
-                let deletion = recv_sap(&peer, Duration::from_secs(1))
-                    .await
-                    .expect("no deletion was sent");
-                assert!(deletion.deletion);
-                assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
-
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            let deletion = recv_sap(&peer, Duration::from_secs(1))
+                .await
+                .expect("no deletion was sent");
+            assert!(deletion.deletion);
+            assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
+        })
+        .await;
     }
 
     fn ipv4_packet(header: u8, payload: &[u8]) -> Vec<u8> {
@@ -1192,85 +1185,73 @@ a=mediaclk:direct=0
     /// which could reach receivers after the new announcement and remove a live session.
     #[tokio::test(flavor = "current_thread")]
     async fn reannouncing_unchanged_session_sends_nothing() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-                let (sap, _events) = Sap::start(
-                    &s,
-                    socket,
-                    LOCALHOST,
-                    peer.local_addr().unwrap(),
-                    SapConfig::default(),
-                );
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                sap.announce_session(sd.clone()).await.unwrap();
-                assert!(
-                    !recv_sap(&peer, Duration::from_secs(1))
-                        .await
-                        .unwrap()
-                        .deletion
-                );
+            let (sap, _events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                SapConfig::default(),
+            );
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd.clone()).await.unwrap();
+            assert!(
+                !recv_sap(&peer, Duration::from_secs(1))
+                    .await
+                    .unwrap()
+                    .deletion
+            );
 
-                sap.announce_session(sd).await.unwrap();
+            sap.announce_session(sd).await.unwrap();
 
-                // well within the 5 s announcement interval
-                let packet = recv_sap(&peer, Duration::from_secs(1)).await;
-                assert!(
-                    packet.is_none(),
-                    "unexpected packet: deletion = {:?}",
-                    packet.map(|p| p.deletion)
-                );
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            // well within the 5 s announcement interval
+            let packet = recv_sap(&peer, Duration::from_secs(1)).await;
+            assert!(
+                packet.is_none(),
+                "unexpected packet: deletion = {:?}",
+                packet.map(|p| p.deletion)
+            );
+        })
+        .await;
     }
 
     /// Regression test: when a session changes, the deletion of the old version must be
     /// sent before the first announcement of the new one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn reannouncing_changed_session_deletes_old_version_first() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-                let (sap, _events) = Sap::start(
-                    &s,
-                    socket,
-                    LOCALHOST,
-                    peer.local_addr().unwrap(),
-                    SapConfig::default(),
-                );
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                sap.announce_session(sd).await.unwrap();
-                let old = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            let (sap, _events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                SapConfig::default(),
+            );
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd).await.unwrap();
+            let old = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
 
-                let changed = MINIMAL_SDP.replace("s=x", "s=y");
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(changed)).unwrap();
-                sap.announce_session(sd).await.unwrap();
+            let changed = MINIMAL_SDP.replace("s=x", "s=y");
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(changed)).unwrap();
+            sap.announce_session(sd).await.unwrap();
 
-                let first = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
-                let second = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
-                assert!(
-                    first.deletion,
-                    "new version was announced before the old one was deleted"
-                );
-                assert_eq!(first.msg_id_hash, old.msg_id_hash);
-                assert!(!second.deletion);
-                assert_eq!(second.sdp.session_name, "y");
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            let first = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            let second = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            assert!(
+                first.deletion,
+                "new version was announced before the old one was deleted"
+            );
+            assert_eq!(first.msg_id_hash, old.msg_id_hash);
+            assert!(!second.deletion);
+            assert_eq!(second.sdp.session_name, "y");
+        })
+        .await;
     }
 
     const ORIGIN_LINE: &str = "o=- 1 7 IN IP4 10.0.1.2\r\n";
@@ -1322,96 +1303,84 @@ a=mediaclk:direct=0
     /// Regression test: announcements larger than 1 KiB must be received in full.
     #[tokio::test(flavor = "current_thread")]
     async fn large_announcement_is_received_in_full() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let sap_addr = socket.local_addr().unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sap_addr = socket.local_addr().unwrap();
 
-                let (_sap, mut events) = Sap::start(
-                    &s,
-                    socket,
-                    LOCALHOST,
-                    peer.local_addr().unwrap(),
-                    SapConfig::default(),
-                );
+            let (_sap, mut events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                SapConfig::default(),
+            );
 
-                // ~5 KiB, like a multi-stream AES67 description
-                let mut sdp = MINIMAL_SDP.to_owned();
-                for i in 0..150 {
-                    sdp.push_str(&format!("a=x-attribute-{i:03}:some value\r\n"));
-                }
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
-                let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
-                assert!(packet.len() > 4000);
-                peer.send_to(&packet, sap_addr).await.unwrap();
+            // ~5 KiB, like a multi-stream AES67 description
+            let mut sdp = MINIMAL_SDP.to_owned();
+            for i in 0..150 {
+                sdp.push_str(&format!("a=x-attribute-{i:03}:some value\r\n"));
+            }
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
+            let packet = encode_sap(&SessionAnnouncement::new(sd, TEST_SOURCE)).unwrap();
+            assert!(packet.len() > 4000);
+            peer.send_to(&packet, sap_addr).await.unwrap();
 
-                let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
-                    .await
-                    .expect("no event was received")
-                    .unwrap();
-                let Event::SessionFound(sa) = event else {
-                    panic!("unexpected deletion");
-                };
-                assert_eq!(sa.sdp.attributes.len(), 150);
-                assert_eq!(sa.sdp.attributes[149].key, "x-attribute-149");
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("no event was received")
+                .unwrap();
+            let Event::SessionFound(sa) = event else {
+                panic!("unexpected deletion");
+            };
+            assert_eq!(sa.sdp.attributes.len(), 150);
+            assert_eq!(sa.sdp.attributes[149].key, "x-attribute-149");
+        })
+        .await;
     }
 
     /// Repeated announcements are reported once, and a deletion as lost.
     #[tokio::test(flavor = "current_thread")]
     async fn events_are_emitted_only_on_changes() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let sap_addr = socket.local_addr().unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sap_addr = socket.local_addr().unwrap();
 
-                let (_sap, mut events) = Sap::start(
-                    &s,
-                    socket,
-                    LOCALHOST,
-                    peer.local_addr().unwrap(),
-                    SapConfig::default(),
-                );
+            let (_sap, mut events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                SapConfig::default(),
+            );
 
-                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
-                let mut sa = SessionAnnouncement::new(sd, TEST_SOURCE);
-                let announcement = encode_sap(&sa).unwrap();
-                sa.deletion = true;
-                let deletion = encode_sap(&sa).unwrap();
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            let mut sa = SessionAnnouncement::new(sd, TEST_SOURCE);
+            let announcement = encode_sap(&sa).unwrap();
+            sa.deletion = true;
+            let deletion = encode_sap(&sa).unwrap();
 
-                for packet in [&announcement, &announcement, &announcement, &deletion] {
-                    peer.send_to(packet, sap_addr).await.unwrap();
-                }
+            for packet in [&announcement, &announcement, &announcement, &deletion] {
+                peer.send_to(packet, sap_addr).await.unwrap();
+            }
 
-                let mut received = Vec::new();
-                while let Ok(Some(event)) =
-                    tokio::time::timeout(Duration::from_millis(200), events.recv()).await
-                {
-                    received.push(match event {
-                        Event::SessionFound(sa) => ("found", sa.msg_id_hash),
-                        Event::SessionLost(sa) => ("lost", sa.msg_id_hash),
-                        Event::SessionUpdated { current, .. } => ("updated", current.msg_id_hash),
-                    });
-                }
-                assert_eq!(
-                    received,
-                    [("found", sa.msg_id_hash), ("lost", sa.msg_id_hash)]
-                );
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            let mut received = Vec::new();
+            while let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            {
+                received.push(match event {
+                    Event::SessionFound(sa) => ("found", sa.msg_id_hash),
+                    Event::SessionLost(sa) => ("lost", sa.msg_id_hash),
+                    Event::SessionUpdated { current, .. } => ("updated", current.msg_id_hash),
+                });
+            }
+            assert_eq!(
+                received,
+                [("found", sa.msg_id_hash), ("lost", sa.msg_id_hash)]
+            );
+        })
+        .await;
     }
 
     #[test]
@@ -1426,36 +1395,30 @@ a=mediaclk:direct=0
     /// origin says: it may hold another address, or a host name.
     #[tokio::test(flavor = "current_thread")]
     async fn originating_source_is_interface_address() {
-        tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-                let (sap, _events) = Sap::start(
-                    &s,
-                    socket,
-                    LOCALHOST,
-                    peer.local_addr().unwrap(),
-                    SapConfig::default(),
-                );
+            let (sap, _events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                SapConfig::default(),
+            );
 
-                for sdp in [
-                    MINIMAL_SDP.to_owned(),
-                    MINIMAL_SDP.replace("o=- 1 1 IN IP4 10.0.1.2", "o=- 2 1 IN IP4 sender.local"),
-                ] {
-                    let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
-                    sap.announce_session(sd).await.unwrap();
-                    let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
-                    assert!(!announcement.deletion);
-                    assert_eq!(announcement.originating_source, LOCALHOST);
-                }
-
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
-            .await
-            .unwrap();
+            for sdp in [
+                MINIMAL_SDP.to_owned(),
+                MINIMAL_SDP.replace("o=- 1 1 IN IP4 10.0.1.2", "o=- 2 1 IN IP4 sender.local"),
+            ] {
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
+                sap.announce_session(sd).await.unwrap();
+                let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+                assert!(!announcement.deletion);
+                assert_eq!(announcement.originating_source, LOCALHOST);
+            }
+        })
+        .await;
     }
 
     #[test]
