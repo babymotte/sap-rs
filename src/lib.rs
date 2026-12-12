@@ -46,6 +46,9 @@ const DEFAULT_MULTICAST_ADDRESS: [u8; 4] = [239, 255, 255, 255];
 const EVENT_CHANNEL_CAPACITY: usize = 100;
 const SOCKET_CHANNEL_CAPACITY: usize = 100;
 const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// Large enough for any UDP datagram, so packets are never truncated. RFC 2974 recommends
+/// announcements of at most 1 KiB, but multi-stream AES67 descriptions often exceed that.
+const RECV_BUFFER_SIZE: usize = 65_536;
 
 const SAP_VERSION: u8 = 1;
 const HEADER_BIT_A: u8 = 0b0001_0000;
@@ -405,7 +408,8 @@ struct IoLoop {
 }
 impl IoLoop {
     async fn io_loop(mut self) -> SapResult<()> {
-        let mut buf = [0; 1024];
+        // on the heap, to keep the size of this future small
+        let mut buf = vec![0; RECV_BUFFER_SIZE];
 
         loop {
             select! {
@@ -1165,6 +1169,45 @@ a=mediaclk:direct=0
     #[test]
     fn announcement_with_only_origin_line_is_rejected() {
         assert!(decode_sap(&ipv4_packet(0b0010_0000, ORIGIN_LINE.as_bytes())).is_err());
+    }
+
+    /// Regression test: announcements larger than 1 KiB must be received in full.
+    #[tokio::test(flavor = "current_thread")]
+    async fn large_announcement_is_received_in_full() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sap_addr = socket.local_addr().unwrap();
+
+                let (_sap, mut events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+
+                // ~5 KiB, like a multi-stream AES67 description
+                let mut sdp = MINIMAL_SDP.to_owned();
+                for i in 0..150 {
+                    sdp.push_str(&format!("a=x-attribute-{i:03}:some value\r\n"));
+                }
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap();
+                let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
+                assert!(packet.len() > 4000);
+                peer.send_to(&packet, sap_addr).await.unwrap();
+
+                let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                    .await
+                    .expect("no event was received")
+                    .unwrap();
+                let Event::SessionFound(sa) = event else {
+                    panic!("unexpected deletion");
+                };
+                assert_eq!(sa.sdp.attributes.len(), 150);
+                assert_eq!(sa.sdp.attributes[149].key, "x-attribute-149");
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
