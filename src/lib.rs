@@ -503,7 +503,8 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
     // auth length is given in 32-bit words (RFC 2974)
     min_length += auth_len as usize * 4;
 
-    if msg.len() <= min_length {
+    // a deletion is identified by originating source and hash alone, so its payload may be empty
+    if msg.len() < min_length || (!deletion && msg.len() == min_length) {
         return Err(Error::MalformedPacket(msg.to_owned()));
     }
 
@@ -524,7 +525,11 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
 
     // some senders pad the payload with NUL bytes
     let payload = payload.trim_end_matches('\0');
-    let sdp = SessionDescription::unmarshal(&mut Cursor::new(payload))?;
+    let sdp = match SessionDescription::unmarshal(&mut Cursor::new(payload)) {
+        Ok(sdp) => sdp,
+        Err(e) if deletion => deletion_sdp(payload).ok_or(e)?,
+        Err(e) => return Err(e.into()),
+    };
 
     Ok(SessionAnnouncement {
         deletion,
@@ -543,7 +548,8 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
 /// Per RFC 2974, the payload type is optional and terminated by a NUL byte. If it is
 /// missing, the payload must be an SDP, which always starts with `v=0`.
 fn split_payload(payload: &[u8]) -> Option<(Option<String>, String)> {
-    if payload.starts_with(b"v=0") {
+    // deletions may carry just the origin line, or no payload at all
+    if payload.is_empty() || payload.starts_with(b"v=0") || payload.starts_with(b"o=") {
         return Some((None, String::from_utf8_lossy(payload).into_owned()));
     }
 
@@ -552,6 +558,28 @@ fn split_payload(payload: &[u8]) -> Option<(Option<String>, String)> {
     let payload = String::from_utf8_lossy(&payload[nul + 1..]).into_owned();
 
     Some((Some(payload_type), payload))
+}
+
+/// Builds the session description of a deletion whose payload is not a complete SDP.
+///
+/// Senders may reduce a deletion's payload to the `o=` line (RFC 2974), or omit it.
+/// The result carries the origin if there is one and is otherwise empty.
+fn deletion_sdp(payload: &str) -> Option<SessionDescription> {
+    if payload.trim().is_empty() {
+        return Some(SessionDescription::default());
+    }
+
+    let origin_line = payload.lines().find(|line| line.starts_with("o="))?;
+    // let the sdp crate parse and validate the origin line
+    let minimal_sdp = format!("v=0\r\n{}\r\ns=-\r\nt=0 0\r\n", origin_line.trim_end());
+    let origin = SessionDescription::unmarshal(&mut Cursor::new(minimal_sdp))
+        .ok()?
+        .origin;
+
+    Some(SessionDescription {
+        origin,
+        ..Default::default()
+    })
 }
 
 /// Media types are case-insensitive and may carry parameters, e.g. `application/sdp; charset=utf-8`.
@@ -1091,6 +1119,52 @@ a=mediaclk:direct=0
             })
             .await
             .unwrap();
+    }
+
+    const ORIGIN_LINE: &str = "o=- 1 7 IN IP4 10.0.1.2\r\n";
+    const DELETION: u8 = 0b0010_0100;
+
+    fn assert_origin(sa: &SessionAnnouncement) {
+        assert_eq!(sa.sdp.origin.session_id, 1);
+        assert_eq!(sa.sdp.origin.session_version, 7);
+        assert_eq!(sa.sdp.origin.unicast_address, "10.0.1.2");
+    }
+
+    #[test]
+    fn deletion_with_only_origin_line_is_decoded() {
+        let decoded = decode_sap(&ipv4_packet(DELETION, ORIGIN_LINE.as_bytes())).unwrap();
+
+        assert!(decoded.deletion);
+        assert_eq!(decoded.payload_type, None);
+        assert_origin(&decoded);
+    }
+
+    #[test]
+    fn deletion_with_payload_type_and_partial_sdp_is_decoded() {
+        let payload = format!("application/sdp\0v=0\r\n{ORIGIN_LINE}");
+
+        let decoded = decode_sap(&ipv4_packet(DELETION, payload.as_bytes())).unwrap();
+
+        assert!(decoded.deletion);
+        assert_origin(&decoded);
+    }
+
+    #[test]
+    fn deletion_with_empty_payload_is_decoded() {
+        let decoded = decode_sap(&ipv4_packet(DELETION, b"")).unwrap();
+
+        assert!(decoded.deletion);
+        assert_eq!(decoded.msg_id_hash, 0x1234);
+    }
+
+    #[test]
+    fn deletion_with_garbage_payload_is_rejected() {
+        assert!(decode_sap(&ipv4_packet(DELETION, b"application/sdp\0garbage")).is_err());
+    }
+
+    #[test]
+    fn announcement_with_only_origin_line_is_rejected() {
+        assert!(decode_sap(&ipv4_packet(0b0010_0000, ORIGIN_LINE.as_bytes())).is_err());
     }
 
     #[test]
