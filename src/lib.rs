@@ -41,6 +41,12 @@ const DEFAULT_PAYLOAD_TYPE: &str = "application/sdp";
 const DEFAULT_SAP_PORT: u16 = 9875;
 const DEFAULT_MULTICAST_ADDRESS: [u8; 4] = [239, 255, 255, 255];
 
+const SAP_VERSION: u8 = 1;
+const HEADER_BIT_A: u8 = 0b0001_0000;
+const HEADER_BIT_T: u8 = 0b0000_0100;
+const HEADER_BIT_E: u8 = 0b0000_0010;
+const HEADER_BIT_C: u8 = 0b0000_0001;
+
 lazy_static! {
     static ref HASH_SEED: u32 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -371,10 +377,17 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
     let auth_len = msg[1];
     let msg_id_hash = u16::from_be_bytes([msg[2], msg[3]]);
 
-    let ipv6 = (header & 0b00001000) >> 3 == 1;
-    let deletion = (header & 0b00000100) >> 2 == 1;
-    let encrypted = (header & 0b00000010) >> 1 == 1;
-    let compressed = header & 0b00000001 == 1;
+    // header layout (RFC 2974): V V V A R T E C
+    let version = header >> 5;
+    if version != SAP_VERSION {
+        return Err(Error::UnsupportedVersion(version));
+    }
+
+    let ipv6 = header & HEADER_BIT_A != 0;
+    // R (reserved) bit is ignored by receivers
+    let deletion = header & HEADER_BIT_T != 0;
+    let encrypted = header & HEADER_BIT_E != 0;
+    let compressed = header & HEADER_BIT_C != 0;
 
     // TODO implement decryption
     if encrypted {
@@ -450,16 +463,14 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
 }
 
 pub fn encode_sap(msg: &SessionAnnouncement) -> Vec<u8> {
-    let v = 1u8;
     let (a, originating_source): (u8, &[u8]) = match msg.originating_source {
-        IpAddr::V4(addr) => (0u8, &addr.octets()),
-        IpAddr::V6(addr) => (1u8, &addr.octets()),
+        IpAddr::V4(addr) => (0, &addr.octets()),
+        IpAddr::V6(addr) => (HEADER_BIT_A, &addr.octets()),
     };
-    let r = 0u8;
-    let t = if msg.deletion { 1u8 } else { 0u8 };
-    let e = if msg.encrypted { 1u8 } else { 0u8 };
-    let c = if msg.compressed { 1u8 } else { 0u8 };
-    let header = v << 5 | a << 4 | r << 3 | t << 2 | e << 1 | c;
+    let t = if msg.deletion { HEADER_BIT_T } else { 0 };
+    let e = if msg.encrypted { HEADER_BIT_E } else { 0 };
+    let c = if msg.compressed { HEADER_BIT_C } else { 0 };
+    let header = SAP_VERSION << 5 | a | t | e | c;
     let auth_len = msg.auth_data.as_ref().map(|d| d.len()).unwrap_or(0) as u8;
     let msg_id_hash = msg.msg_id_hash.to_be_bytes();
 
@@ -588,5 +599,61 @@ a=mediaclk:direct=0
         assert_eq!(sa.originating_source, decoded.originating_source);
         assert_eq!(sa.payload_type, decoded.payload_type);
         assert_eq!(sa.sdp.marshal().replace('\r', ""), sdp);
+    }
+
+    const MINIMAL_SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.1.2\r\ns=x\r\nt=0 0\r\n";
+
+    #[test]
+    fn encoded_header_has_rfc_2974_bit_layout() {
+        let mut sa = SessionAnnouncement::new(
+            SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(encode_sap(&sa)[0], 0b0010_0000);
+
+        sa.deletion = true;
+        sa.originating_source = "fe80::1".parse().unwrap();
+        assert_eq!(encode_sap(&sa)[0], 0b0011_0100);
+    }
+
+    #[test]
+    fn ipv6_packet_is_decoded_correctly() {
+        let source: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let mut packet = vec![0b0011_0000, 0, 0x12, 0x34];
+        packet.extend_from_slice(&source.octets());
+        packet.extend_from_slice(b"application/sdp\0");
+        packet.extend_from_slice(MINIMAL_SDP.as_bytes());
+
+        let decoded = decode_sap(&packet).unwrap();
+
+        assert_eq!(decoded.originating_source, IpAddr::V6(source));
+        assert_eq!(decoded.msg_id_hash, 0x1234);
+        assert!(!decoded.deletion);
+        assert_eq!(decoded.payload_type.as_deref(), Some("application/sdp"));
+    }
+
+    #[test]
+    fn reserved_bit_is_ignored() {
+        let mut packet = vec![0b0010_1000, 0, 0x12, 0x34, 10, 0, 1, 2];
+        packet.extend_from_slice(MINIMAL_SDP.as_bytes());
+
+        let decoded = decode_sap(&packet).unwrap();
+
+        assert_eq!(
+            decoded.originating_source,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2))
+        );
+    }
+
+    #[test]
+    fn unsupported_version_is_rejected() {
+        let mut packet = vec![0b0100_0000, 0, 0x12, 0x34, 10, 0, 1, 2];
+        packet.extend_from_slice(MINIMAL_SDP.as_bytes());
+
+        assert!(matches!(
+            decode_sap(&packet),
+            Err(Error::UnsupportedVersion(2))
+        ));
     }
 }

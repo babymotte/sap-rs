@@ -28,6 +28,8 @@ pub enum Error {
     AddrParseError(#[from] AddrParseError),
     #[error("malformed session announement packet: {0:?}")]
     MalformedPacket(Vec<u8>),
+    #[error("unsupported SAP version: {0}")]
+    UnsupportedVersion(u8),
     #[error("sdp parse error: {0}")]
     SdpParseError(#[from] sdp::Error),
     #[error("not implemented: {0}")]
