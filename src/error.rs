@@ -25,8 +25,7 @@ use tokio::sync::{mpsc::error::SendError, oneshot::error::RecvError};
 /// An error returned by this crate.
 #[derive(Error, Debug, Diagnostic)]
 pub enum Error {
-    /// A network error. Also returned with the message "internal channel error" when a
-    /// request is made to a SAP subsystem that has already stopped.
+    /// A network error.
     #[error("network io error: {0}")]
     IoError(#[from] io::Error),
     /// A received packet is too short or its payload cannot be split into payload type
@@ -50,13 +49,10 @@ pub enum Error {
     /// `"compression"`.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
-    /// The SAP subsystem stopped before it answered a request.
-    #[error("internal channel error: {0}")]
-    RecvError(#[from] RecvError),
     /// The [`SapConfig`](crate::SapConfig) is invalid. Contains the reason.
     #[error("invalid configuration: {0}")]
     InvalidConfig(&'static str),
-    /// A session cannot be announced because the SAP subsystem is shutting down.
+    /// The SAP subsystem is shutting down or has stopped, so it cannot handle the request.
     #[error("SAP is shutting down")]
     ShuttingDown,
     /// The network interface does not exist, or has no IPv4 address that can be used for
@@ -65,9 +61,17 @@ pub enum Error {
     NoIpAddress(String),
 }
 
+// The SAP subsystem's channels only close when it stops.
+
 impl<T> From<SendError<T>> for Error {
     fn from(_: SendError<T>) -> Self {
-        Error::IoError(io::Error::other("internal channel error"))
+        Error::ShuttingDown
+    }
+}
+
+impl From<RecvError> for Error {
+    fn from(_: RecvError) -> Self {
+        Error::ShuttingDown
     }
 }
 

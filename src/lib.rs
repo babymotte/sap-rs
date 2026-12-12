@@ -520,8 +520,7 @@ impl Sap {
     ///
     /// # Errors
     ///
-    /// - [`Error::ShuttingDown`] if the SAP subsystem is shutting down
-    /// - [`Error::IoError`] or [`Error::RecvError`] if the SAP subsystem has already stopped
+    /// [`Error::ShuttingDown`] if the SAP subsystem is shutting down or has stopped.
     pub async fn announce_session(&self, sd: SessionDescription) -> SapResult<()> {
         let sa = SessionAnnouncement::new(sd, self.originating_source);
         let (tx, rx) = oneshot::channel();
@@ -536,7 +535,7 @@ impl Sap {
     ///
     /// # Errors
     ///
-    /// [`Error::IoError`] or [`Error::RecvError`] if the SAP subsystem has already stopped.
+    /// [`Error::ShuttingDown`] if the SAP subsystem has stopped.
     pub async fn delete_session(&self, session_id: u64) -> SapResult<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -549,7 +548,7 @@ impl Sap {
     ///
     /// # Errors
     ///
-    /// [`Error::IoError`] or [`Error::RecvError`] if the SAP subsystem has already stopped.
+    /// [`Error::ShuttingDown`] if the SAP subsystem has stopped.
     pub async fn delete_all_sessions(&self) -> SapResult<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx.send(Message::DeleteAllSessions(tx)).await?;
@@ -1541,6 +1540,36 @@ a=mediaclk:direct=0
                 let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
                 assert!(!announcement.deletion);
                 assert_eq!(announcement.originating_source, LOCALHOST);
+            }
+        })
+        .await;
+    }
+
+    /// Requests to a SAP subsystem that has stopped fail with `ShuttingDown`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn requests_after_shutdown_fail_with_shutting_down() {
+        run_with_subsystem(|s| async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (sap, _events) = Sap::start(
+                &s,
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                SapConfig::default(),
+            );
+
+            s.request_global_shutdown();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            let results = [
+                sap.announce_session(sd).await,
+                sap.delete_session(1).await,
+                sap.delete_all_sessions().await,
+            ];
+            for result in results {
+                assert!(matches!(result, Err(Error::ShuttingDown)), "{result:?}");
             }
         })
         .await;
