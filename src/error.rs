@@ -30,6 +30,8 @@ pub enum Error {
     MalformedPacket(Vec<u8>),
     #[error("unsupported SAP version: {0}")]
     UnsupportedVersion(u8),
+    #[error("invalid auth data length: {0} bytes (must be a multiple of 4 and at most 1020)")]
+    InvalidAuthDataLength(usize),
     #[error("sdp parse error: {0}")]
     SdpParseError(#[from] sdp::Error),
     #[error("not implemented: {0}")]

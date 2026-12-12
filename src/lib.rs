@@ -60,7 +60,9 @@ pub struct SessionAnnouncement {
     pub encrypted: bool,
     pub compressed: bool,
     pub msg_id_hash: u16,
-    pub auth_data: Option<String>,
+    /// Authentication data, including any padding. Its length must be a multiple of 4 bytes
+    /// and at most 1020 bytes, since the header carries it as a count of 32-bit words.
+    pub auth_data: Option<Vec<u8>>,
     pub originating_source: IpAddr,
     pub payload_type: Option<String>,
     pub sdp: SessionDescription,
@@ -256,7 +258,7 @@ async fn send_announcement(
         multicast_addr,
         announcement.sdp.marshal()
     );
-    let msg = encode_sap(announcement);
+    let msg = encode_sap(announcement)?;
     socket.send_to(&msg, multicast_addr).await?;
     Ok(())
 }
@@ -421,14 +423,15 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
 
     let auth_data_start = min_length;
 
-    min_length += auth_len as usize;
+    // auth length is given in 32-bit words (RFC 2974)
+    min_length += auth_len as usize * 4;
 
     if msg.len() <= min_length {
         return Err(Error::MalformedPacket(msg.to_owned()));
     }
 
     let auth_data = if auth_len > 0 {
-        Some(String::from_utf8_lossy(&msg[auth_data_start..min_length]).to_string())
+        Some(msg[auth_data_start..min_length].to_vec())
     } else {
         None
     };
@@ -462,7 +465,7 @@ pub fn decode_sap(msg: &[u8]) -> SapResult<SessionAnnouncement> {
     })
 }
 
-pub fn encode_sap(msg: &SessionAnnouncement) -> Vec<u8> {
+pub fn encode_sap(msg: &SessionAnnouncement) -> SapResult<Vec<u8>> {
     let (a, originating_source): (u8, &[u8]) = match msg.originating_source {
         IpAddr::V4(addr) => (0, &addr.octets()),
         IpAddr::V6(addr) => (HEADER_BIT_A, &addr.octets()),
@@ -471,7 +474,12 @@ pub fn encode_sap(msg: &SessionAnnouncement) -> Vec<u8> {
     let e = if msg.encrypted { HEADER_BIT_E } else { 0 };
     let c = if msg.compressed { HEADER_BIT_C } else { 0 };
     let header = SAP_VERSION << 5 | a | t | e | c;
-    let auth_len = msg.auth_data.as_ref().map(|d| d.len()).unwrap_or(0) as u8;
+    let auth_data = msg.auth_data.as_deref().unwrap_or_default();
+    if !auth_data.len().is_multiple_of(4) {
+        return Err(Error::InvalidAuthDataLength(auth_data.len()));
+    }
+    let auth_len = u8::try_from(auth_data.len() / 4)
+        .map_err(|_| Error::InvalidAuthDataLength(auth_data.len()))?;
     let msg_id_hash = msg.msg_id_hash.to_be_bytes();
 
     let mut data = Vec::new();
@@ -479,16 +487,14 @@ pub fn encode_sap(msg: &SessionAnnouncement) -> Vec<u8> {
     data.push(auth_len);
     data.extend_from_slice(&msg_id_hash);
     data.extend_from_slice(originating_source);
-    if let Some(auth_data) = &msg.auth_data {
-        data.extend_from_slice(auth_data.as_bytes());
-    }
+    data.extend_from_slice(auth_data);
     if let Some(payload_type) = &msg.payload_type {
         data.extend_from_slice(payload_type.as_bytes());
         data.push(b'\0');
     }
     data.extend_from_slice(msg.sdp.marshal().as_bytes());
 
-    data
+    Ok(data)
 }
 
 fn sdp_hash(sdp: &SessionDescription) -> u16 {
@@ -587,7 +593,7 @@ a=mediaclk:direct=0
             sdp: SessionDescription::unmarshal(&mut Cursor::new(sdp)).unwrap(),
         };
 
-        let sa_msg = encode_sap(&sa);
+        let sa_msg = encode_sap(&sa).unwrap();
 
         let decoded = decode_sap(&sa_msg).unwrap();
 
@@ -610,11 +616,11 @@ a=mediaclk:direct=0
         )
         .unwrap();
 
-        assert_eq!(encode_sap(&sa)[0], 0b0010_0000);
+        assert_eq!(encode_sap(&sa).unwrap()[0], 0b0010_0000);
 
         sa.deletion = true;
         sa.originating_source = "fe80::1".parse().unwrap();
-        assert_eq!(encode_sap(&sa)[0], 0b0011_0100);
+        assert_eq!(encode_sap(&sa).unwrap()[0], 0b0011_0100);
     }
 
     #[test]
@@ -644,6 +650,59 @@ a=mediaclk:direct=0
             decoded.originating_source,
             IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2))
         );
+    }
+
+    #[test]
+    fn auth_length_is_decoded_as_32_bit_words() {
+        let auth = [0x20, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef];
+        let mut packet = vec![0b0010_0000, 2, 0x12, 0x34, 10, 0, 1, 2];
+        packet.extend_from_slice(&auth);
+        packet.extend_from_slice(b"application/sdp\0");
+        packet.extend_from_slice(MINIMAL_SDP.as_bytes());
+
+        let decoded = decode_sap(&packet).unwrap();
+
+        assert_eq!(decoded.auth_data.as_deref(), Some(&auth[..]));
+        assert_eq!(decoded.payload_type.as_deref(), Some("application/sdp"));
+    }
+
+    #[test]
+    fn auth_data_is_encoded_with_length_in_32_bit_words() {
+        let mut sa = SessionAnnouncement::new(
+            SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap(),
+        )
+        .unwrap();
+        let auth = vec![0x20, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef];
+        sa.auth_data = Some(auth.clone());
+
+        let packet = encode_sap(&sa).unwrap();
+
+        assert_eq!(packet[1], 2);
+        assert_eq!(&packet[8..16], &auth[..]);
+        assert_eq!(decode_sap(&packet).unwrap().auth_data, Some(auth));
+    }
+
+    #[test]
+    fn auth_data_with_invalid_length_is_rejected() {
+        let mut sa = SessionAnnouncement::new(
+            SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap(),
+        )
+        .unwrap();
+
+        sa.auth_data = Some(vec![0; 5]);
+        assert!(matches!(
+            encode_sap(&sa),
+            Err(Error::InvalidAuthDataLength(5))
+        ));
+
+        sa.auth_data = Some(vec![0; 1024]);
+        assert!(matches!(
+            encode_sap(&sa),
+            Err(Error::InvalidAuthDataLength(1024))
+        ));
+
+        sa.auth_data = Some(vec![0; 1020]);
+        assert_eq!(encode_sap(&sa).unwrap()[1], 255);
     }
 
     #[test]
