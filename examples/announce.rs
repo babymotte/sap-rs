@@ -1,5 +1,5 @@
 use miette::{IntoDiagnostic, Result};
-use sap_rs::Sap;
+use sap_rs::{Sap, SapConfig};
 use sdp::SessionDescription;
 use std::{
     io::{self, Cursor},
@@ -33,7 +33,9 @@ async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
         .await
         .into_diagnostic()?;
 
-    let (sap, _events) = Sap::new(&subsys, iface_name).await.into_diagnostic()?;
+    let (sap, _events) = Sap::new(&subsys, iface_name, SapConfig::default())
+        .await
+        .into_diagnostic()?;
 
     let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).into_diagnostic()?;
 

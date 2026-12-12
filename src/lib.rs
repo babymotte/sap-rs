@@ -15,6 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+use config::jittered_interval;
 use error::{Error, SapResult};
 use lazy_static::lazy_static;
 use murmur3::murmur3_32;
@@ -39,8 +40,11 @@ use tokio::{
 use tosub::Subsystem;
 use tracing::{debug, error, info, trace, warn};
 
+mod config;
 pub mod error;
 mod session_cache;
+
+pub use config::SapConfig;
 
 const DEFAULT_PAYLOAD_TYPE: &str = "application/sdp";
 const DEFAULT_SAP_PORT: u16 = 9875;
@@ -110,6 +114,7 @@ impl SessionAnnouncement {
 
 pub struct SapActor {
     subsys: Subsystem,
+    config: SapConfig,
     rx: mpsc::Receiver<Vec<u8>>,
     active_sessions: HashMap<u64, ActiveSession>,
     event_tx: mpsc::Sender<Event>,
@@ -256,21 +261,21 @@ impl SapActor {
         deletion_announcement.deletion = true;
 
         let tx = self.announcement_sender.clone();
+        let interval = self.config.announcement_interval;
+        let jitter = self.config.announcement_jitter;
 
         let Some(subsys) = self.subsys.spawn(
             format!("announcement/{}", announcement.msg_id_hash),
-            |s| async move {
-                let mut interval = interval(Duration::from_secs(5));
-
+            move |s| async move {
+                // TODO RFC 2974 derives the interval from the bandwidth used by all announcements
                 loop {
-                    // TODO receive other announcements and update delay
-                    // TODO send announcement in according intervals
-                    //
+                    if tx.send(announcement.clone()).await.is_err() {
+                        // IO loop is gone, nothing left to send to
+                        return Ok(());
+                    }
+
                     select! {
-                        _ = interval.tick() => if tx.send(announcement.clone()).await.is_err() {
-                            // IO loop is gone, nothing left to send to
-                            return Ok(());
-                        },
+                        _ = sleep(jittered_interval(interval, jitter)) => (),
                         _ = s.shutdown_requested() => break,
                     }
                 }
@@ -361,20 +366,23 @@ impl Sap {
     pub async fn new(
         subsys: &Subsystem,
         iface_name: String,
+        config: SapConfig,
     ) -> SapResult<(Self, mpsc::Receiver<Event>)> {
+        config.validate()?;
         let socket = create_socket(iface_name).await?;
         let multicast_addr = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS)),
             DEFAULT_SAP_PORT,
         );
 
-        Ok(Self::start(subsys, socket, multicast_addr))
+        Ok(Self::start(subsys, socket, multicast_addr, config))
     }
 
     fn start(
         subsys: &Subsystem,
         socket: UdpSocket,
         multicast_addr: SocketAddr,
+        config: SapConfig,
     ) -> (Self, mpsc::Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (msg_tx, msg_rx) = mpsc::channel(100);
@@ -399,7 +407,8 @@ impl Sap {
                 active_sessions: HashMap::new(),
                 event_tx,
                 dropping_events: false,
-                session_cache: SessionCache::default(),
+                session_cache: SessionCache::new(&config),
+                config,
                 msg_rx,
                 announcement_sender: announce_tx,
                 rx: socket_rx,
@@ -881,7 +890,8 @@ a=mediaclk:direct=0
                 let sap_addr = socket.local_addr().unwrap();
 
                 // keep the event receiver alive, but never read from it
-                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let (sap, _events) =
+                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
 
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 let packet = encode_sap(&SessionAnnouncement::new(sd.clone()).unwrap()).unwrap();
@@ -920,7 +930,12 @@ a=mediaclk:direct=0
                 let sap_addr = socket.local_addr().unwrap();
 
                 // an IPv6 destination on an IPv4 socket: every send fails
-                let (sap, mut events) = Sap::start(&s, socket, "[::1]:9875".parse().unwrap());
+                let (sap, mut events) = Sap::start(
+                    &s,
+                    socket,
+                    "[::1]:9875".parse().unwrap(),
+                    SapConfig::default(),
+                );
 
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd.clone()).await.unwrap();
@@ -950,6 +965,43 @@ a=mediaclk:direct=0
         Some(decode_sap(&buf[..len]).unwrap())
     }
 
+    /// The configured announcement interval is used, with jitter.
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_is_announced_at_configured_interval() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+                let config = SapConfig {
+                    announcement_interval: Duration::from_millis(100),
+                    announcement_jitter: 0.2,
+                    ..Default::default()
+                };
+                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap(), config);
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+                sap.announce_session(sd).await.unwrap();
+
+                // the first announcement goes out immediately
+                recv_sap(&peer, Duration::from_millis(50)).await.unwrap();
+                let start = Instant::now();
+                for _ in 0..5 {
+                    recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+                }
+                let elapsed = start.elapsed();
+
+                // 5 intervals of 80..120 ms each, with some slack for scheduling
+                assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+                assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
+    }
+
     /// Regression test: dropping the last `Sap` handle must delete all announced
     /// sessions and stop announcing them.
     #[tokio::test(flavor = "current_thread")]
@@ -961,7 +1013,11 @@ a=mediaclk:direct=0
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sap_addr = socket.local_addr().unwrap();
 
-                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let config = SapConfig {
+                    announcement_interval: Duration::from_millis(100),
+                    ..Default::default()
+                };
+                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap(), config);
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd.clone()).await.unwrap();
 
@@ -970,19 +1026,24 @@ a=mediaclk:direct=0
 
                 drop(sap);
 
-                let deletion = recv_sap(&peer, Duration::from_secs(1))
-                    .await
-                    .expect("no deletion was sent");
-                assert!(deletion.deletion);
+                // announcements sent before the drop may still be in flight
+                let deletion = loop {
+                    let packet = recv_sap(&peer, Duration::from_secs(1))
+                        .await
+                        .expect("no deletion was sent");
+                    if packet.deletion {
+                        break packet;
+                    }
+                };
                 assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
 
                 // incoming traffic after the drop must not crash anything
                 let packet = encode_sap(&SessionAnnouncement::new(sd).unwrap()).unwrap();
                 peer.send_to(&packet, sap_addr).await.unwrap();
 
-                // longer than the 5 s announcement interval
+                // several announcement intervals
                 assert!(
-                    recv_sap(&peer, Duration::from_secs(6)).await.is_none(),
+                    recv_sap(&peer, Duration::from_millis(500)).await.is_none(),
                     "session is still being announced"
                 );
 
@@ -1005,7 +1066,8 @@ a=mediaclk:direct=0
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sap_addr = socket.local_addr().unwrap();
 
-                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let (sap, _events) =
+                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd.clone()).await.unwrap();
                 let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
@@ -1097,7 +1159,8 @@ a=mediaclk:direct=0
                 let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let (sap, _events) =
+                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd.clone()).await.unwrap();
                 assert!(
@@ -1134,7 +1197,8 @@ a=mediaclk:direct=0
                 let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let (sap, _events) =
+                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 sap.announce_session(sd).await.unwrap();
                 let old = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
@@ -1216,7 +1280,8 @@ a=mediaclk:direct=0
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sap_addr = socket.local_addr().unwrap();
 
-                let (_sap, mut events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let (_sap, mut events) =
+                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
 
                 // ~5 KiB, like a multi-stream AES67 description
                 let mut sdp = MINIMAL_SDP.to_owned();
@@ -1255,7 +1320,8 @@ a=mediaclk:direct=0
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sap_addr = socket.local_addr().unwrap();
 
-                let (_sap, mut events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let (_sap, mut events) =
+                    Sap::start(&s, socket, peer.local_addr().unwrap(), SapConfig::default());
 
                 let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
                 let mut sa = SessionAnnouncement::new(sd).unwrap();

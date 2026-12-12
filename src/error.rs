@@ -40,6 +40,8 @@ pub enum Error {
     NotImplemented(&'static str),
     #[error("internal channel error: {0}")]
     RecvError(#[from] RecvError),
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(&'static str),
     #[error("no IP address found for interface: {0}")]
     NoIpAddress(String),
 }

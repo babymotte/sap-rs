@@ -18,20 +18,11 @@
 //! Tracks the sessions announced by others, so that events are only emitted when
 //! something changes, and sessions that are no longer announced time out.
 
-use crate::{Event, SessionAnnouncement};
+use crate::{Event, SapConfig, SessionAnnouncement};
 use sdp::description::session::Origin;
 use std::{collections::HashMap, net::IpAddr, time::Duration};
 use tokio::time::Instant;
 
-/// A session times out after this many of its announcement intervals without an announcement.
-const SESSION_TIMEOUT_INTERVALS: u32 = 10;
-/// Lower bound for the timeout of a session whose announcement interval is known.
-///
-/// RFC 2974 uses one hour here, which is far too long for AES67 stream discovery,
-/// where senders typically announce every few seconds to a minute.
-const MIN_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
-/// Timeout of a session that was announced only once, so its interval is not known yet (RFC 2974).
-const INITIAL_SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Shorter gaps between two announcements are not taken as the announcement interval,
 /// e.g. packets that arrive twice.
 const MIN_OBSERVED_INTERVAL: Duration = Duration::from_secs(1);
@@ -49,17 +40,6 @@ struct KnownSession {
 }
 
 impl KnownSession {
-    fn expires_at(&self) -> Instant {
-        if self.deleted {
-            return self.last_seen;
-        }
-        let timeout = match self.max_interval {
-            Some(interval) => (interval * SESSION_TIMEOUT_INTERVALS).max(MIN_SESSION_TIMEOUT),
-            None => INITIAL_SESSION_TIMEOUT,
-        };
-        self.last_seen + timeout
-    }
-
     fn lost_event(&self) -> Event {
         let mut announcement = self.announcement.clone();
         announcement.deletion = true;
@@ -70,12 +50,23 @@ impl KnownSession {
 /// The cache is only updated once the event a change causes has been delivered,
 /// so it always reflects what the consumer has been told: an event that could not be
 /// delivered is retried with the next announcement or expiry check.
-#[derive(Default)]
 pub(crate) struct SessionCache {
     sessions: HashMap<SessionKey, KnownSession>,
+    timeout_intervals: u32,
+    min_timeout: Duration,
+    initial_timeout: Duration,
 }
 
 impl SessionCache {
+    pub(crate) fn new(config: &SapConfig) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            timeout_intervals: config.session_timeout_intervals,
+            min_timeout: config.min_session_timeout,
+            initial_timeout: config.initial_session_timeout,
+        }
+    }
+
     /// Processes a received announcement. `deliver` is called with the event it causes,
     /// if any, and must return whether it was delivered.
     pub(crate) fn receive(
@@ -149,7 +140,7 @@ impl SessionCache {
         let expired: Vec<SessionKey> = self
             .sessions
             .iter()
-            .filter(|(_, known)| known.expires_at() <= now)
+            .filter(|(_, known)| self.expires_at(known) <= now)
             .map(|(key, _)| *key)
             .collect();
 
@@ -160,6 +151,19 @@ impl SessionCache {
                 self.sessions.remove(&key);
             }
         }
+    }
+}
+
+impl SessionCache {
+    fn expires_at(&self, known: &KnownSession) -> Instant {
+        if known.deleted {
+            return known.last_seen;
+        }
+        let timeout = match known.max_interval {
+            Some(interval) => (interval * self.timeout_intervals).max(self.min_timeout),
+            None => self.initial_timeout,
+        };
+        known.last_seen + timeout
     }
 }
 
@@ -240,7 +244,7 @@ mod tests {
 
     #[test]
     fn repeated_announcement_is_reported_once() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
         let t0 = Instant::now();
 
@@ -257,7 +261,7 @@ mod tests {
 
     #[test]
     fn deletion_of_known_session_is_reported() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
         let t0 = Instant::now();
 
@@ -270,7 +274,7 @@ mod tests {
 
     #[test]
     fn deletion_of_unknown_session_is_ignored() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
 
         cache.receive(deletion(1), Instant::now(), |e| consumer.deliver(e));
@@ -280,7 +284,7 @@ mod tests {
 
     #[test]
     fn session_announced_once_times_out_after_an_hour() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
         let t0 = Instant::now();
 
@@ -296,7 +300,7 @@ mod tests {
 
     #[test]
     fn session_times_out_after_ten_intervals() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
         let t0 = Instant::now();
         let last = t0 + Duration::from_secs(30);
@@ -314,7 +318,7 @@ mod tests {
 
     #[test]
     fn short_intervals_time_out_after_a_minute() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
         let t0 = Instant::now();
         let last = t0 + Duration::from_secs(1);
@@ -332,7 +336,7 @@ mod tests {
 
     #[test]
     fn duplicate_packets_do_not_shorten_the_timeout() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
         let t0 = Instant::now();
         let last = t0 + Duration::from_secs(300);
@@ -348,7 +352,7 @@ mod tests {
 
     #[test]
     fn modified_session_is_reported_as_updated() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
         let t0 = Instant::now();
 
@@ -368,7 +372,7 @@ mod tests {
 
     #[test]
     fn undelivered_found_event_is_retried_with_next_announcement() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::default();
         let t0 = Instant::now();
 
@@ -381,7 +385,7 @@ mod tests {
 
     #[test]
     fn undelivered_lost_event_is_retried_at_next_expiry_check() {
-        let mut cache = SessionCache::default();
+        let mut cache = SessionCache::new(&SapConfig::default());
         let mut consumer = Consumer::accepting();
         let t0 = Instant::now();
 

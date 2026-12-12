@@ -1,5 +1,5 @@
 use miette::{IntoDiagnostic, Result};
-use sap_rs::{Event, Sap};
+use sap_rs::{Event, Sap, SapConfig};
 use std::{io, time::Duration};
 use tokio::select;
 use tosub::Subsystem;
@@ -35,7 +35,9 @@ async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
         .await
         .into_diagnostic()?;
 
-    let (_sap, mut events) = Sap::new(&subsys, iface_name).await.into_diagnostic()?;
+    let (_sap, mut events) = Sap::new(&subsys, iface_name, SapConfig::default())
+        .await
+        .into_diagnostic()?;
 
     loop {
         select! {
