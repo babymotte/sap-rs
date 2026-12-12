@@ -52,7 +52,7 @@ pub enum Error {
     /// The [`SapConfig`](crate::SapConfig) is invalid. Contains the reason.
     #[error("invalid configuration: {0}")]
     InvalidConfig(&'static str),
-    /// The SAP subsystem is shutting down or has stopped, so it cannot handle the request.
+    /// SAP is shutting down or has stopped, so it cannot handle the request.
     #[error("SAP is shutting down")]
     ShuttingDown,
     /// The network interface does not exist, or has no IPv4 address that can be used for
@@ -61,7 +61,7 @@ pub enum Error {
     NoIpAddress(String),
 }
 
-// The SAP subsystem's channels only close when it stops.
+// SAP's internal channels only close when it stops.
 
 impl<T> From<SendError<T>> for Error {
     fn from(_: SendError<T>) -> Self {

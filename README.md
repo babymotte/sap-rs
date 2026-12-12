@@ -4,14 +4,14 @@ A pure Rust implementation of the Session Announcement Protocol (SAP, [RFC 2974]
 built for AES67 stream discovery.
 
 It lets an application announce its media sessions on the local network and discover the
-sessions announced by others, using [tokio](https://tokio.rs) and the
-[tosub](https://crates.io/crates/tosub) subsystem framework.
+sessions announced by others. It runs in background tasks on a [tokio](https://tokio.rs)
+runtime.
 
 ## Features
 
 - **Announcing**: sessions are announced periodically, with random jitter so that senders
   do not announce in lockstep. A deletion is sent when a session is deleted or replaced,
-  when the `Sap` handle is dropped, and on shutdown.
+  and on shutdown.
 - **Discovery**: received announcements are reported as events only when something changes:
   a session is found, modified by its sender, deleted, or times out.
 - **Wire format**: IPv4 and IPv6 originating sources, authentication data (passed through,
@@ -23,9 +23,7 @@ sessions announced by others, using [tokio](https://tokio.rs) and the
 use miette::IntoDiagnostic;
 use sap_rs::{Event, Sap, SapConfig};
 use sdp::SessionDescription;
-use std::{io::Cursor, process::ExitCode, time::Duration};
-use tokio::select;
-use tosub::Subsystem;
+use std::io::Cursor;
 
 const SDP: &str = "v=0
 o=- 123456 1 IN IP4 192.168.1.10
@@ -37,46 +35,51 @@ a=rtpmap:98 L24/48000/2
 ";
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> miette::Result<ExitCode> {
-    tosub::build_root("my-app")
-        .catch_signals()
-        .with_timeout(Duration::from_secs(1))
-        .start(run)
-        .await
-}
+async fn main() -> miette::Result<()> {
+    let (sap, mut events) = Sap::new("eth0", SapConfig::default()).await?;
 
-async fn run(subsys: Subsystem) -> miette::Result<()> {
-    let (sap, mut events) = Sap::new(&subsys, "eth0".to_owned(), SapConfig::default()).await?;
-
-    // announced every 5 s (±1/3) until deleted, the Sap handle is dropped,
-    // or the subsystem shuts down
+    // announced every 5 s (±1/3) until deleted or SAP shuts down
     let sdp = SessionDescription::unmarshal(&mut Cursor::new(SDP)).into_diagnostic()?;
     sap.announce_session(sdp).await?;
 
-    loop {
-        select! {
-            event = events.recv() => match event {
-                Some(Event::SessionFound(sa)) => {
+    // yields `None` once SAP has shut down
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            match event {
+                Event::SessionFound(sa) => {
                     println!("found {} from {}", sa.sdp.session_name, sa.originating_source);
                 }
-                Some(Event::SessionUpdated { previous, current }) => {
+                Event::SessionUpdated { previous, current } => {
                     println!("updated {} -> {}", previous.msg_id_hash, current.msg_id_hash);
                 }
-                Some(Event::SessionLost(sa)) => {
+                Event::SessionLost(sa) => {
                     println!("lost {} from {}", sa.sdp.session_name, sa.originating_source);
                 }
-                None => break,
-            },
-            _ = subsys.shutdown_requested() => break,
+            }
         }
-    }
+    });
+
+    tokio::signal::ctrl_c().await.into_diagnostic()?;
+    // sends the deletion of the session before returning
+    sap.shutdown().await;
 
     Ok(())
 }
 ```
 
-`Sap` is cheap to clone; all clones control the same announcer. Use `delete_session` with an
+`Sap` is cheap to clone; all clones control the same instance. Use `delete_session` with an
 SDP session id, or `delete_all_sessions`, to stop announcing.
+
+### Shutdown
+
+SAP shuts down when `sap.shutdown()` is called on any clone of the handle, or when the last
+clone is dropped. It then sends a deletion for each of its sessions and closes its socket,
+and the event receiver yields `None`.
+
+Call `sap.shutdown()` before the process exits, from wherever you handle signals or
+cancellation: it waits until the deletions have been sent. Dropping the handles shuts SAP
+down in the background, so the process may exit before the deletions go out. Code that needs
+to wait while another task shuts SAP down can use `sap.stopped()`.
 
 ### Events
 

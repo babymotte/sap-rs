@@ -5,11 +5,7 @@
 use miette::{IntoDiagnostic, Result};
 use sap_rs::{Sap, SapConfig};
 use sdp::SessionDescription;
-use std::{
-    io::{self, Cursor},
-    time::Duration,
-};
-use tosub::Subsystem;
+use std::io::{self, Cursor};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main(flavor = "current_thread")]
@@ -23,29 +19,18 @@ async fn main() -> Result<()> {
         .nth(1)
         .expect("specify interface name as first argument");
 
-    let _ = tosub::build_root("sap-browser")
-        .catch_signals()
-        .with_timeout(Duration::from_secs(1))
-        .start(|s| run(s, iface_name))
-        .await?;
-
-    Ok(())
-}
-
-async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
     let sdp = tokio::fs::read_to_string("./examples/test.sdp")
         .await
         .into_diagnostic()?;
 
-    let (sap, _events) = Sap::new(&subsys, iface_name, SapConfig::default())
-        .await
-        .into_diagnostic()?;
+    let (sap, _events) = Sap::new(&iface_name, SapConfig::default()).await?;
 
     let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).into_diagnostic()?;
+    sap.announce_session(sd).await?;
 
-    sap.announce_session(sd).await.into_diagnostic()?;
-
-    subsys.shutdown_requested().await;
+    // announce until Ctrl+C, then send the deletion before exiting
+    tokio::signal::ctrl_c().await.into_diagnostic()?;
+    sap.shutdown().await;
 
     Ok(())
 }

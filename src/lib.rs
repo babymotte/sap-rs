@@ -19,28 +19,32 @@
 //! [RFC 2974](https://www.rfc-editor.org/rfc/rfc2974)), built for AES67 stream discovery.
 //!
 //! [`Sap`] announces sessions on the local network and reports the sessions announced
-//! by others as [`Event`]s. It runs as a [tosub](https://crates.io/crates/tosub)
-//! subsystem on a tokio runtime. [`encode_sap`] and [`decode_sap`] give direct access to
-//! the wire format.
+//! by others as [`Event`]s. It runs in background tasks on a tokio runtime.
+//! [`encode_sap`] and [`decode_sap`] give direct access to the wire format.
 //!
 //! ```no_run
 //! use miette::IntoDiagnostic;
 //! use sap_rs::{Event, Sap, SapConfig};
 //! use sdp::SessionDescription;
 //! use std::io::Cursor;
-//! use tosub::Subsystem;
 //!
-//! async fn run(subsys: Subsystem, sdp: &str) -> miette::Result<()> {
-//!     let (sap, mut events) = Sap::new(&subsys, "eth0".to_owned(), SapConfig::default()).await?;
+//! async fn run(sdp: &str) -> miette::Result<()> {
+//!     let (sap, mut events) = Sap::new("eth0", SapConfig::default()).await?;
 //!
 //!     let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp)).into_diagnostic()?;
 //!     sap.announce_session(sd).await?;
 //!
-//!     while let Some(event) = events.recv().await {
-//!         if let Event::SessionFound(sa) = event {
-//!             println!("found {} from {}", sa.sdp.session_name, sa.originating_source);
+//!     tokio::spawn(async move {
+//!         while let Some(event) = events.recv().await {
+//!             if let Event::SessionFound(sa) = event {
+//!                 println!("found {} from {}", sa.sdp.session_name, sa.originating_source);
+//!             }
 //!         }
-//!     }
+//!     });
+//!
+//!     tokio::signal::ctrl_c().await.into_diagnostic()?;
+//!     // sends the deletion of the session before returning
+//!     sap.shutdown().await;
 //!     Ok(())
 //! }
 //! ```
@@ -63,11 +67,11 @@ use tokio::{
     select,
     sync::{
         mpsc::{self, error::TrySendError},
-        oneshot,
+        oneshot, watch,
     },
+    task::JoinHandle,
     time::{Instant, MissedTickBehavior, interval, sleep},
 };
-use tosub::Subsystem;
 use tracing::{debug, info, trace, warn};
 
 mod config;
@@ -161,7 +165,6 @@ impl SessionAnnouncement {
 }
 
 struct SapActor {
-    subsys: Subsystem,
     config: SapConfig,
     rx: mpsc::Receiver<Vec<u8>>,
     active_sessions: HashMap<u64, ActiveSession>,
@@ -172,10 +175,14 @@ struct SapActor {
     announcement_sender: mpsc::Sender<SessionAnnouncement>,
 }
 
+/// A session announced by this host. Dropping it stops the announcement task, which then
+/// sends a deletion.
 struct ActiveSession {
     /// the encoded announcement, to detect unchanged re-announcements
     packet: Option<Vec<u8>>,
-    subsys: Subsystem,
+    /// stops the announcement task when dropped
+    _stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
 }
 
 /// A change in the set of sessions announced on the network.
@@ -205,20 +212,26 @@ enum Message {
     AnnounceSession(Box<SessionAnnouncement>, oneshot::Sender<SapResult<()>>),
     DeleteSession(u64, oneshot::Sender<SapResult<()>>),
     DeleteAllSessions(oneshot::Sender<SapResult<()>>),
+    Shutdown,
 }
 
 impl SapActor {
-    async fn run(mut self) -> SapResult<()> {
+    async fn run(mut self) {
         let mut expiry_check = interval(SESSION_EXPIRY_CHECK_INTERVAL);
         expiry_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             select! {
-                recv = self.msg_rx.recv() => if let Some(msg) = recv {
-                    self.process_api_msg(msg).await?;
-                } else {
-                    info!("Message channel closed, shutting down SAP actor.");
-                    break;
+                recv = self.msg_rx.recv() => match recv {
+                    Some(Message::Shutdown) => {
+                        info!("Shutdown requested, shutting down SAP actor.");
+                        break;
+                    }
+                    Some(msg) => self.process_api_msg(msg).await,
+                    None => {
+                        info!("All Sap handles dropped, shutting down SAP actor.");
+                        break;
+                    }
                 },
                 _ = expiry_check.tick() => self.expire_sessions(),
                 recv = self.rx.recv() => if let Some(data) = recv {
@@ -227,37 +240,32 @@ impl SapActor {
                     info!("Socket channel closed, shutting down SAP actor.");
                     break;
                 },
-                _ = self.subsys.shutdown_requested() => {
-                    info!("Shutdown requested, shutting down SAP actor.");
-                    break;
-                },
             }
         }
 
-        // the announcement subsystems are not shut down along with this one: stop them
-        // explicitly, so they send their deletions and stop announcing; the IO loop
-        // keeps running until they are done
-        self.delete_all_sessions().await?;
+        // the announcement tasks send their deletions and stop announcing once their
+        // sessions are dropped; the IO loop keeps running until they are done
+        self.delete_all_sessions();
 
         info!("SAP actor stopped.");
-
-        Ok(())
     }
 
-    async fn process_api_msg(&mut self, msg: Message) -> SapResult<()> {
+    async fn process_api_msg(&mut self, msg: Message) {
         match msg {
             Message::AnnounceSession(sa, tx) => {
                 tx.send(self.announce_session(*sa).await).ok();
             }
             Message::DeleteSession(id, tx) => {
-                tx.send(self.delete_session(id).await).ok();
+                self.delete_session(id);
+                tx.send(Ok(())).ok();
             }
             Message::DeleteAllSessions(tx) => {
-                tx.send(self.delete_all_sessions().await).ok();
+                self.delete_all_sessions();
+                tx.send(Ok(())).ok();
             }
+            // handled in `run`
+            Message::Shutdown => (),
         }
-
-        Ok(())
     }
 
     fn forward_announcement(&mut self, buf: &[u8]) {
@@ -303,10 +311,13 @@ impl SapActor {
 
         if let Some(old) = self.active_sessions.remove(&session_id) {
             info!("Replacing active session {session_id}.");
-            old.subsys.request_local_shutdown();
-            // the old version's deletion is queued once its subsystem has finished, so
-            // it is guaranteed to be sent before the new version's first announcement
-            old.subsys.join().await.ok();
+            let ActiveSession {
+                _stop: stop, task, ..
+            } = old;
+            drop(stop);
+            // the old version's deletion is queued once its task has finished, so it is
+            // guaranteed to be sent before the new version's first announcement
+            task.await.ok();
         }
 
         let mut deletion_announcement = announcement.clone();
@@ -316,55 +327,50 @@ impl SapActor {
         let interval = self.config.announcement_interval;
         let jitter = self.config.announcement_jitter;
 
-        let Some(subsys) = self.subsys.spawn(
-            format!("announcement/{}", announcement.msg_id_hash),
-            move |s| async move {
-                // TODO RFC 2974 derives the interval from the bandwidth used by all announcements
-                loop {
-                    if tx.send(announcement.clone()).await.is_err() {
-                        // IO loop is gone, nothing left to send to
-                        return Ok(());
-                    }
+        // the task stops when the sender is dropped
+        let (stop, mut stop_requested) = oneshot::channel::<()>();
 
-                    select! {
-                        _ = sleep(jittered_interval(interval, jitter)) => (),
-                        _ = s.shutdown_requested() => break,
-                    }
+        let task = tokio::spawn(async move {
+            // TODO RFC 2974 derives the interval from the bandwidth used by all announcements
+            loop {
+                if tx.send(announcement.clone()).await.is_err() {
+                    // IO loop is gone, nothing left to send to
+                    return;
                 }
 
-                tx.send(deletion_announcement).await.ok();
+                select! {
+                    _ = sleep(jittered_interval(interval, jitter)) => (),
+                    _ = &mut stop_requested => break,
+                }
+            }
 
-                Ok::<(), error::Error>(())
+            tx.send(deletion_announcement).await.ok();
+        });
+
+        self.active_sessions.insert(
+            session_id,
+            ActiveSession {
+                packet,
+                _stop: stop,
+                task,
             },
-        ) else {
-            // the actor is shutting down, so the session would never be announced
-            return Err(Error::ShuttingDown);
-        };
-
-        self.active_sessions
-            .insert(session_id, ActiveSession { packet, subsys });
+        );
 
         Ok(())
     }
 
-    async fn delete_session(&mut self, session_id: u64) -> SapResult<()> {
-        if let Some(active) = self.active_sessions.remove(&session_id) {
+    fn delete_session(&mut self, session_id: u64) {
+        if self.active_sessions.remove(&session_id).is_some() {
             info!("Deleting active session {session_id}.");
-            active.subsys.request_local_shutdown();
         } else {
             debug!("No session active, nothing to delete.");
         }
-
-        Ok(())
     }
 
-    async fn delete_all_sessions(&mut self) -> SapResult<()> {
-        for (session_id, active) in self.active_sessions.drain() {
+    fn delete_all_sessions(&mut self) {
+        for (session_id, _) in self.active_sessions.drain() {
             info!("Deleting active session {session_id}.");
-            active.subsys.request_local_shutdown();
         }
-
-        Ok(())
     }
 }
 
@@ -412,18 +418,38 @@ async fn send_announcement(
 
 /// Announces sessions on the local network and discovers the sessions announced by others.
 ///
-/// Created with [`Sap::new`]. The handle is cheap to clone, and all clones control the same
-/// announcer. When the last clone is dropped, or the subsystem it runs in shuts down, all
-/// sessions are deleted: a deletion is sent for each of them before the socket is closed.
+/// Created with [`Sap::new`], it runs in background tasks on the current tokio runtime.
+/// The handle is cheap to clone, and all clones control the same instance.
+///
+/// # Shutdown
+///
+/// SAP shuts down when [`Sap::shutdown`] is called on any clone, or when the last clone is
+/// dropped. It then stops announcing, sends a deletion for each of its sessions, and closes
+/// the socket. The event receiver yields `None` from then on.
+///
+/// Before the process exits, call [`Sap::shutdown`]: it waits until the deletions have been
+/// sent. Dropping all handles also shuts SAP down, but in the background, so the process may
+/// exit before the deletions go out. To trigger shutdown from a signal, call it from wherever
+/// the signal is handled:
+///
+/// ```no_run
+/// # async fn run(sap: sap_rs::Sap) {
+/// tokio::signal::ctrl_c().await.ok();
+/// sap.shutdown().await;
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Sap {
     msg_tx: mpsc::Sender<Message>,
     /// the address of the interface sessions are announced on
     originating_source: IpAddr,
+    /// closed once SAP has stopped and its socket is closed
+    stopped: watch::Receiver<()>,
 }
 
 impl Sap {
-    /// Starts SAP on the given network interface, in a subsystem spawned under `subsys`.
+    /// Starts SAP on the given network interface. It runs until [`Sap::shutdown`] is called
+    /// or the last clone of the handle is dropped.
     ///
     /// Binds a UDP socket to port 9875 on all addresses (with `SO_REUSEADDR`, so other SAP
     /// software on the host can do the same), and joins the SAP multicast group
@@ -439,8 +465,7 @@ impl Sap {
     /// - [`Error::NoIpAddress`] if the interface does not exist or has no suitable IPv4 address
     /// - [`Error::IoError`] if the socket cannot be set up
     pub async fn new(
-        subsys: &Subsystem,
-        iface_name: String,
+        iface_name: &str,
         config: SapConfig,
     ) -> SapResult<(Self, mpsc::Receiver<Event>)> {
         config.validate()?;
@@ -451,7 +476,6 @@ impl Sap {
         );
 
         Ok(Self::start(
-            subsys,
             socket,
             IpAddr::V4(iface_ip),
             multicast_addr,
@@ -460,7 +484,6 @@ impl Sap {
     }
 
     fn start(
-        subsys: &Subsystem,
         socket: UdpSocket,
         originating_source: IpAddr,
         multicast_addr: SocketAddr,
@@ -469,23 +492,22 @@ impl Sap {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (msg_tx, msg_rx) = mpsc::channel(100);
         let (socket_tx, socket_rx) = mpsc::channel(SOCKET_CHANNEL_CAPACITY);
+        let (announce_tx, announce_rx) = mpsc::channel(1);
+        let (stopped_tx, stopped_rx) = watch::channel(());
 
-        subsys.spawn("sap", move |s| {
-            let (announce_tx, announce_rx) = mpsc::channel(1);
+        tokio::spawn(
+            IoLoop {
+                socket,
+                multicast_addr,
+                socket_tx,
+                announce_rx,
+                _stopped: stopped_tx,
+            }
+            .io_loop(),
+        );
 
-            s.spawn("socket", move |s| {
-                IoLoop {
-                    s,
-                    socket,
-                    multicast_addr,
-                    socket_tx,
-                    announce_rx,
-                }
-                .io_loop()
-            });
-
+        tokio::spawn(
             SapActor {
-                subsys: s,
                 active_sessions: HashMap::new(),
                 event_tx,
                 dropping_events: false,
@@ -495,16 +517,36 @@ impl Sap {
                 announcement_sender: announce_tx,
                 rx: socket_rx,
             }
-            .run()
-        });
+            .run(),
+        );
 
         (
             Sap {
                 msg_tx,
                 originating_source,
+                stopped: stopped_rx,
             },
             event_rx,
         )
+    }
+
+    /// Shuts SAP down and waits until it has stopped, see [Shutdown](Sap#shutdown).
+    /// Returns immediately if it has already stopped.
+    pub async fn shutdown(&self) {
+        // fails only if SAP is already shutting down
+        self.msg_tx.send(Message::Shutdown).await.ok();
+        self.stopped().await;
+    }
+
+    /// Waits until SAP has stopped, see [Shutdown](Sap#shutdown): it has sent a deletion
+    /// for each of its sessions and closed its socket.
+    ///
+    /// For code that waits while another task calls [`Sap::shutdown`] on a clone. Since this
+    /// handle keeps SAP running, it does not complete by itself.
+    pub async fn stopped(&self) {
+        let mut stopped = self.stopped.clone();
+        // the sender never sends, it is only dropped when SAP stops
+        while stopped.changed().await.is_ok() {}
     }
 
     /// Starts announcing a session, repeatedly at the configured interval, until it is
@@ -520,7 +562,7 @@ impl Sap {
     ///
     /// # Errors
     ///
-    /// [`Error::ShuttingDown`] if the SAP subsystem is shutting down or has stopped.
+    /// [`Error::ShuttingDown`] if SAP is shutting down or has stopped.
     pub async fn announce_session(&self, sd: SessionDescription) -> SapResult<()> {
         let sa = SessionAnnouncement::new(sd, self.originating_source);
         let (tx, rx) = oneshot::channel();
@@ -535,7 +577,7 @@ impl Sap {
     ///
     /// # Errors
     ///
-    /// [`Error::ShuttingDown`] if the SAP subsystem has stopped.
+    /// [`Error::ShuttingDown`] if SAP is shutting down or has stopped.
     pub async fn delete_session(&self, session_id: u64) -> SapResult<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -548,7 +590,7 @@ impl Sap {
     ///
     /// # Errors
     ///
-    /// [`Error::ShuttingDown`] if the SAP subsystem has stopped.
+    /// [`Error::ShuttingDown`] if SAP is shutting down or has stopped.
     pub async fn delete_all_sessions(&self) -> SapResult<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx.send(Message::DeleteAllSessions(tx)).await?;
@@ -557,27 +599,28 @@ impl Sap {
 }
 
 struct IoLoop {
-    s: Subsystem,
     socket: UdpSocket,
     multicast_addr: SocketAddr,
     socket_tx: mpsc::Sender<Vec<u8>>,
     announce_rx: mpsc::Receiver<SessionAnnouncement>,
+    /// dropped when the loop ends, which tells `Sap::stopped` that SAP has stopped
+    _stopped: watch::Sender<()>,
 }
 impl IoLoop {
-    async fn io_loop(mut self) -> SapResult<()> {
+    async fn io_loop(mut self) {
         // on the heap, to keep the size of this future small
         let mut buf = vec![0; RECV_BUFFER_SIZE];
 
         loop {
             select! {
                 // IO errors are logged, never returned: a transient network problem must not
-                // end the loop, which would take the whole subsystem tree down with it
+                // end the loop, which would stop SAP
                 recv = self.socket.recv(&mut buf) => match recv {
                     // never await the actor here, so receiving cannot hold up sending
                     Ok(len) => match self.socket_tx.try_send(buf[..len].to_vec()) {
                         Ok(()) => (),
                         Err(TrySendError::Full(_)) => warn!("SAP actor is not keeping up, dropping received packet."),
-                        // the actor is gone, but announcement subsystems may still have
+                        // the actor is gone, but announcement tasks may still have
                         // deletions to send: keep going until announce_rx is closed
                         Err(TrySendError::Closed(_)) => trace!("SAP actor stopped, discarding received packet."),
                     },
@@ -598,11 +641,7 @@ impl IoLoop {
             }
         }
 
-        self.s.request_local_shutdown();
-
         info!("SAP socket closed.");
-
-        Ok(())
     }
 }
 
@@ -838,10 +877,10 @@ fn get_iface_ipv4(iface_name: &str) -> Option<Ipv4Addr> {
 
 /// Creates the SAP socket on the given interface and returns it along with the
 /// interface's IPv4 address.
-async fn create_socket(iface_name: String) -> SapResult<(UdpSocket, Ipv4Addr)> {
+async fn create_socket(iface_name: &str) -> SapResult<(UdpSocket, Ipv4Addr)> {
     let multicast_addr = Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS);
     let iface_ip =
-        get_iface_ipv4(&iface_name).ok_or_else(|| Error::NoIpAddress(iface_name.clone()))?;
+        get_iface_ipv4(iface_name).ok_or_else(|| Error::NoIpAddress(iface_name.to_owned()))?;
     let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_SAP_PORT);
 
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -866,7 +905,6 @@ async fn create_socket(iface_name: String) -> SapResult<(UdpSocket, Ipv4Addr)> {
 mod tests {
 
     use super::*;
-    use std::process::ExitCode;
 
     #[test]
     fn sdp_gets_hashed_correctly() {
@@ -931,23 +969,20 @@ a=mediaclk:direct=0
         }
     }
 
-    /// Runs a test inside a tosub root subsystem and shuts it down afterwards. Fails if
-    /// any subsystem crashed or had to be shut down forcefully.
-    async fn run_with_subsystem<F, Fut>(test: F)
-    where
-        F: FnOnce(Subsystem) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        let exit_code = tosub::build_root("test")
-            .with_timeout(Duration::from_secs(1))
-            .start(|s| async move {
-                test(s.clone()).await;
-                s.request_global_shutdown();
-                Ok::<(), miette::Report>(())
-            })
+    /// Runs a test with a time limit, so that a test that hangs fails instead.
+    async fn run_test(test: impl Future<Output = ()>) {
+        tokio::time::timeout(Duration::from_secs(10), test)
             .await
-            .unwrap();
-        assert_eq!(exit_code, ExitCode::SUCCESS);
+            .expect("test timed out");
+    }
+
+    /// Starts SAP on the given socket, announcing to `multicast_addr` from `LOCALHOST`.
+    fn start_sap(
+        socket: UdpSocket,
+        multicast_addr: SocketAddr,
+        config: SapConfig,
+    ) -> (Sap, mpsc::Receiver<Event>) {
+        Sap::start(socket, LOCALHOST, multicast_addr, config)
     }
 
     const MINIMAL_SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.1.2\r\ns=x\r\nt=0 0\r\n";
@@ -1054,19 +1089,14 @@ a=mediaclk:direct=0
     /// stall the API or outgoing announcements.
     #[tokio::test(flavor = "current_thread")]
     async fn undrained_event_receiver_does_not_block_announcing() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sap_addr = socket.local_addr().unwrap();
 
             // keep the event receiver alive, but never read from it
-            let (sap, _events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                peer.local_addr().unwrap(),
-                SapConfig::default(),
-            );
+            let (sap, _events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
 
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             let packet = encode_sap(&SessionAnnouncement::new(sd.clone(), TEST_SOURCE)).unwrap();
@@ -1093,19 +1123,14 @@ a=mediaclk:direct=0
     /// Regression test: a failing send must neither end the IO loop nor crash the app.
     #[tokio::test(flavor = "current_thread")]
     async fn send_error_does_not_end_io_loop() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sap_addr = socket.local_addr().unwrap();
 
             // an IPv6 destination on an IPv4 socket: every send fails
-            let (sap, mut events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                "[::1]:9875".parse().unwrap(),
-                SapConfig::default(),
-            );
+            let (sap, mut events) =
+                start_sap(socket, "[::1]:9875".parse().unwrap(), SapConfig::default());
 
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             sap.announce_session(sd.clone()).await.unwrap();
@@ -1134,7 +1159,7 @@ a=mediaclk:direct=0
     /// The configured announcement interval is used, with jitter.
     #[tokio::test(flavor = "current_thread")]
     async fn session_is_announced_at_configured_interval() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
@@ -1143,8 +1168,7 @@ a=mediaclk:direct=0
                 announcement_jitter: 0.2,
                 ..Default::default()
             };
-            let (sap, _events) =
-                Sap::start(&s, socket, LOCALHOST, peer.local_addr().unwrap(), config);
+            let (sap, _events) = start_sap(socket, peer.local_addr().unwrap(), config);
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             sap.announce_session(sd).await.unwrap();
 
@@ -1167,7 +1191,7 @@ a=mediaclk:direct=0
     /// sessions and stop announcing them.
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_sap_deletes_sessions_and_stops_announcing() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sap_addr = socket.local_addr().unwrap();
@@ -1176,8 +1200,7 @@ a=mediaclk:direct=0
                 announcement_interval: Duration::from_millis(100),
                 ..Default::default()
             };
-            let (sap, _events) =
-                Sap::start(&s, socket, LOCALHOST, peer.local_addr().unwrap(), config);
+            let (sap, _events) = start_sap(socket, peer.local_addr().unwrap(), config);
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             sap.announce_session(sd.clone()).await.unwrap();
 
@@ -1214,19 +1237,14 @@ a=mediaclk:direct=0
     /// keep arriving.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_sends_deletion_under_incoming_traffic() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let flooder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sap_addr = socket.local_addr().unwrap();
 
-            let (sap, _events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                peer.local_addr().unwrap(),
-                SapConfig::default(),
-            );
+            let (sap, _events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             sap.announce_session(sd.clone()).await.unwrap();
             let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
@@ -1240,7 +1258,7 @@ a=mediaclk:direct=0
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
 
-            s.request_global_shutdown();
+            sap.shutdown().await;
 
             let deletion = recv_sap(&peer, Duration::from_secs(1))
                 .await
@@ -1309,17 +1327,12 @@ a=mediaclk:direct=0
     /// which could reach receivers after the new announcement and remove a live session.
     #[tokio::test(flavor = "current_thread")]
     async fn reannouncing_unchanged_session_sends_nothing() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-            let (sap, _events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                peer.local_addr().unwrap(),
-                SapConfig::default(),
-            );
+            let (sap, _events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             sap.announce_session(sd.clone()).await.unwrap();
             assert!(
@@ -1346,17 +1359,12 @@ a=mediaclk:direct=0
     /// sent before the first announcement of the new one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn reannouncing_changed_session_deletes_old_version_first() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-            let (sap, _events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                peer.local_addr().unwrap(),
-                SapConfig::default(),
-            );
+            let (sap, _events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             sap.announce_session(sd).await.unwrap();
             let old = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
@@ -1427,18 +1435,13 @@ a=mediaclk:direct=0
     /// Regression test: announcements larger than 1 KiB must be received in full.
     #[tokio::test(flavor = "current_thread")]
     async fn large_announcement_is_received_in_full() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sap_addr = socket.local_addr().unwrap();
 
-            let (_sap, mut events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                peer.local_addr().unwrap(),
-                SapConfig::default(),
-            );
+            let (_sap, mut events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
 
             // ~5 KiB, like a multi-stream AES67 description
             let mut sdp = MINIMAL_SDP.to_owned();
@@ -1466,18 +1469,13 @@ a=mediaclk:direct=0
     /// Repeated announcements are reported once, and a deletion as lost.
     #[tokio::test(flavor = "current_thread")]
     async fn events_are_emitted_only_on_changes() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sap_addr = socket.local_addr().unwrap();
 
-            let (_sap, mut events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                peer.local_addr().unwrap(),
-                SapConfig::default(),
-            );
+            let (_sap, mut events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
 
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             let mut sa = SessionAnnouncement::new(sd, TEST_SOURCE);
@@ -1519,17 +1517,12 @@ a=mediaclk:direct=0
     /// origin says: it may hold another address, or a host name.
     #[tokio::test(flavor = "current_thread")]
     async fn originating_source_is_interface_address() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-            let (sap, _events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                peer.local_addr().unwrap(),
-                SapConfig::default(),
-            );
+            let (sap, _events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
 
             for sdp in [
                 MINIMAL_SDP.to_owned(),
@@ -1545,22 +1538,16 @@ a=mediaclk:direct=0
         .await;
     }
 
-    /// Requests to a SAP subsystem that has stopped fail with `ShuttingDown`.
+    /// Requests to a SAP instance that has stopped fail with `ShuttingDown`.
     #[tokio::test(flavor = "current_thread")]
     async fn requests_after_shutdown_fail_with_shutting_down() {
-        run_with_subsystem(|s| async move {
+        run_test(async move {
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let (sap, _events) = Sap::start(
-                &s,
-                socket,
-                LOCALHOST,
-                peer.local_addr().unwrap(),
-                SapConfig::default(),
-            );
+            let (sap, _events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
 
-            s.request_global_shutdown();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            sap.shutdown().await;
 
             let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
             let results = [
@@ -1571,6 +1558,41 @@ a=mediaclk:direct=0
             for result in results {
                 assert!(matches!(result, Err(Error::ShuttingDown)), "{result:?}");
             }
+        })
+        .await;
+    }
+
+    /// `shutdown` returns only once all deletions have been sent, and ends the events.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_waits_until_deletions_are_sent() {
+        run_test(async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+            let (sap, mut events) =
+                start_sap(socket, peer.local_addr().unwrap(), SapConfig::default());
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd).await.unwrap();
+            let announcement = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+
+            // waiting on a clone must complete when another clone shuts down
+            let other = sap.clone();
+            let stopped = tokio::spawn(async move { other.stopped().await });
+
+            sap.shutdown().await;
+
+            // already sent, so it must be there without waiting
+            let deletion = recv_sap(&peer, Duration::from_millis(10))
+                .await
+                .expect("shutdown returned before the deletion was sent");
+            assert!(deletion.deletion);
+            assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
+
+            assert!(events.recv().await.is_none());
+            stopped.await.unwrap();
+
+            // shutting down again returns immediately
+            sap.shutdown().await;
         })
         .await;
     }

@@ -900,7 +900,6 @@ dependencies = [
  "socket2",
  "thiserror 2.0.21",
  "tokio",
- "tosub",
  "tracing",
  "tracing-subscriber",
  "worterbuch-client",
@@ -1285,34 +1284,6 @@ dependencies = [
  "log",
  "tokio",
  "tungstenite",
-]
-
-[[package]]
-name = "tokio-util"
-version = "0.7.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
-dependencies = [
- "bytes",
- "futures-core",
- "futures-sink",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
-name = "tosub"
-version = "4.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ef9e1ae1f7692e3755d74311df46c590fd2c794db40ab2f8b7c4750644058be"
-dependencies = [
- "miette",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

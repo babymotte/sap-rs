@@ -4,9 +4,8 @@
 
 use miette::{IntoDiagnostic, Result};
 use sap_rs::{Event, Sap, SapConfig};
-use std::{io, time::Duration};
+use std::io;
 use tokio::select;
-use tosub::Subsystem;
 use tracing::{debug, warn};
 use tracing_subscriber::EnvFilter;
 use worterbuch_client::{connect_with_default_config, topic};
@@ -22,16 +21,6 @@ async fn main() -> Result<()> {
         .nth(1)
         .expect("specify interface name as first argument");
 
-    let _ = tosub::build_root("sap-browser")
-        .catch_signals()
-        .with_timeout(Duration::from_secs(1))
-        .start(|s| run(s, iface_name))
-        .await?;
-
-    Ok(())
-}
-
-async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
     let (wb, mut on_wb_disconnect, _) = connect_with_default_config().await.into_diagnostic()?;
 
     wb.set_client_name("SAP browser").await.ok();
@@ -39,12 +28,11 @@ async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
         .await
         .into_diagnostic()?;
 
-    let (_sap, mut events) = Sap::new(&subsys, iface_name, SapConfig::default())
-        .await
-        .into_diagnostic()?;
+    let (sap, mut events) = Sap::new(&iface_name, SapConfig::default()).await?;
 
     loop {
         select! {
+            _ = tokio::signal::ctrl_c() => break,
             _ = &mut on_wb_disconnect => {
                 warn!("wb connection closed");
                 break
@@ -73,11 +61,13 @@ async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
                         },
                     }
                 },
+                // SAP has shut down
                 None => break,
             },
-            _ = subsys.shutdown_requested() => break,
         }
     }
+
+    sap.shutdown().await;
 
     Ok(())
 }
