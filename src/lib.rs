@@ -105,11 +105,17 @@ impl SessionAnnouncement {
 pub struct SapActor {
     subsys: Subsystem,
     rx: mpsc::Receiver<Vec<u8>>,
-    deletion_announcements: HashMap<u64, Subsystem>,
+    active_sessions: HashMap<u64, ActiveSession>,
     event_tx: mpsc::Sender<Event>,
     dropping_events: bool,
     msg_rx: mpsc::Receiver<Message>,
     announcement_sender: mpsc::Sender<SessionAnnouncement>,
+}
+
+struct ActiveSession {
+    /// the encoded announcement, to detect unchanged re-announcements
+    packet: Option<Vec<u8>>,
+    subsys: Subsystem,
 }
 
 pub enum Event {
@@ -216,15 +222,32 @@ impl SapActor {
             announcement.msg_id_hash
         );
 
-        self.delete_session(announcement.sdp.origin.session_id)
-            .await?;
+        let packet = encode_sap(&announcement).ok();
+
+        if let Some(active) = self.active_sessions.get(&session_id)
+            && packet.is_some()
+            && active.packet == packet
+        {
+            // stopping and restarting would send a deletion that may reach
+            // receivers after the new announcement and remove a live session
+            debug!("Session {session_id} is already announced unchanged, nothing to do.");
+            return Ok(());
+        }
+
+        if let Some(old) = self.active_sessions.remove(&session_id) {
+            info!("Replacing active session {session_id}.");
+            old.subsys.request_local_shutdown();
+            // the old version's deletion is queued once its subsystem has finished, so
+            // it is guaranteed to be sent before the new version's first announcement
+            old.subsys.join().await.ok();
+        }
 
         let mut deletion_announcement = announcement.clone();
         deletion_announcement.deletion = true;
 
         let tx = self.announcement_sender.clone();
 
-        let Some(announcement) = self.subsys.spawn(
+        let Some(subsys) = self.subsys.spawn(
             format!("announcement/{}", announcement.msg_id_hash),
             |s| async move {
                 let mut interval = interval(Duration::from_secs(5));
@@ -250,15 +273,16 @@ impl SapActor {
             return Ok(());
         };
 
-        self.deletion_announcements.insert(session_id, announcement);
+        self.active_sessions
+            .insert(session_id, ActiveSession { packet, subsys });
 
         Ok(())
     }
 
     async fn delete_session(&mut self, session_id: u64) -> SapResult<()> {
-        if let Some(subsys) = self.deletion_announcements.remove(&session_id) {
+        if let Some(active) = self.active_sessions.remove(&session_id) {
             info!("Deleting active session {session_id}.");
-            subsys.request_local_shutdown();
+            active.subsys.request_local_shutdown();
         } else {
             debug!("No session active, nothing to delete.");
         }
@@ -267,11 +291,9 @@ impl SapActor {
     }
 
     async fn delete_all_sessions(&mut self) -> SapResult<()> {
-        let sessions = self.deletion_announcements.drain().collect::<Vec<_>>();
-
-        for (session_id, subsys) in sessions {
+        for (session_id, active) in self.active_sessions.drain() {
             info!("Deleting active session {session_id}.");
-            subsys.request_local_shutdown();
+            active.subsys.request_local_shutdown();
         }
 
         Ok(())
@@ -317,8 +339,6 @@ impl Sap {
         socket: UdpSocket,
         multicast_addr: SocketAddr,
     ) -> (Self, mpsc::Receiver<Event>) {
-        let deletion_announcements = HashMap::new();
-
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (msg_tx, msg_rx) = mpsc::channel(100);
         let (socket_tx, socket_rx) = mpsc::channel(SOCKET_CHANNEL_CAPACITY);
@@ -339,7 +359,7 @@ impl Sap {
 
             SapActor {
                 subsys: s,
-                deletion_announcements,
+                active_sessions: HashMap::new(),
                 event_tx,
                 dropping_events: false,
                 msg_rx,
@@ -998,6 +1018,79 @@ a=mediaclk:direct=0
             decode_sap(&ipv4_packet(0b0010_0001, MINIMAL_SDP.as_bytes())),
             Err(Error::NotImplemented("compression"))
         ));
+    }
+
+    /// Regression test: re-announcing an unchanged session must not send a deletion,
+    /// which could reach receivers after the new announcement and remove a live session.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reannouncing_unchanged_session_sends_nothing() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+                sap.announce_session(sd.clone()).await.unwrap();
+                assert!(
+                    !recv_sap(&peer, Duration::from_secs(1))
+                        .await
+                        .unwrap()
+                        .deletion
+                );
+
+                sap.announce_session(sd).await.unwrap();
+
+                // well within the 5 s announcement interval
+                let packet = recv_sap(&peer, Duration::from_secs(1)).await;
+                assert!(
+                    packet.is_none(),
+                    "unexpected packet: deletion = {:?}",
+                    packet.map(|p| p.deletion)
+                );
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Regression test: when a session changes, the deletion of the old version must be
+    /// sent before the first announcement of the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reannouncing_changed_session_deletes_old_version_first() {
+        tosub::build_root("test")
+            .with_timeout(Duration::from_secs(1))
+            .start(|s| async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+                let (sap, _events) = Sap::start(&s, socket, peer.local_addr().unwrap());
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+                sap.announce_session(sd).await.unwrap();
+                let old = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+
+                let changed = MINIMAL_SDP.replace("s=x", "s=y");
+                let sd = SessionDescription::unmarshal(&mut Cursor::new(changed)).unwrap();
+                sap.announce_session(sd).await.unwrap();
+
+                let first = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+                let second = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+                assert!(
+                    first.deletion,
+                    "new version was announced before the old one was deleted"
+                );
+                assert_eq!(first.msg_id_hash, old.msg_id_hash);
+                assert!(!second.deletion);
+                assert_eq!(second.sdp.session_name, "y");
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
