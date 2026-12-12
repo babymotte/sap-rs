@@ -57,6 +57,14 @@ async fn run(subsys: Subsystem, iface_name: String) -> Result<()> {
                             debug!("SDP {} was deleted by {}.", sa.msg_id_hash, sa.originating_source);
                             wb.delete::<String>(key).await.into_diagnostic()?;
                         },
+                        Event::SessionUpdated { previous, current } => {
+                            let previous_key = topic!("discovery/sap", previous.originating_source.to_string(), previous.msg_id_hash);
+                            let key = topic!("discovery/sap", current.originating_source.to_string(), current.msg_id_hash);
+                            let sdp = current.sdp.marshal();
+                            debug!("SDP {} was updated to {} by {}:\n{}", previous.msg_id_hash, current.msg_id_hash, current.originating_source, sdp);
+                            wb.delete::<String>(previous_key).await.into_diagnostic()?;
+                            wb.set(key, sdp).await.into_diagnostic()?;
+                        },
                     }
                 },
                 None => break,

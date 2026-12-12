@@ -134,9 +134,15 @@ struct ActiveSession {
 pub enum Event {
     /// A session was announced for the first time.
     SessionFound(SessionAnnouncement),
-    /// A session was deleted, timed out, or replaced by a modified version (which is
-    /// reported as found right after). Carries the last announcement of the session.
+    /// A session was deleted or timed out. Carries the last announcement of the session.
     SessionLost(SessionAnnouncement),
+    /// The sender modified a known session: a new message id hash was announced from the
+    /// same source with the same `o=` identity (username, session id, address).
+    /// The announcements are boxed to keep this variant as small as the others.
+    SessionUpdated {
+        previous: Box<SessionAnnouncement>,
+        current: Box<SessionAnnouncement>,
+    },
 }
 
 enum Message {
@@ -202,8 +208,8 @@ impl SapActor {
         trace!("forwarding SAP message");
         match decode_sap(buf) {
             Ok(sap) => {
-                self.session_cache.receive(sap, Instant::now(), |events| {
-                    deliver_events(&self.event_tx, &mut self.dropping_events, events)
+                self.session_cache.receive(sap, Instant::now(), |event| {
+                    deliver_event(&self.event_tx, &mut self.dropping_events, event)
                 });
             }
             Err(e) => {
@@ -213,8 +219,8 @@ impl SapActor {
     }
 
     fn expire_sessions(&mut self) {
-        self.session_cache.expire(Instant::now(), |events| {
-            deliver_events(&self.event_tx, &mut self.dropping_events, events)
+        self.session_cache.expire(Instant::now(), |event| {
+            deliver_event(&self.event_tx, &mut self.dropping_events, event)
         });
     }
 
@@ -304,41 +310,31 @@ impl SapActor {
     }
 }
 
-/// Delivers either all of the given events or none of them, without waiting: a consumer
-/// that is slow or never reads events must not stall the actor, and with it the API and
-/// outgoing announcements. Returns whether the events were delivered.
-fn deliver_events(
-    event_tx: &mpsc::Sender<Event>,
-    dropping_events: &mut bool,
-    events: Vec<Event>,
-) -> bool {
-    if event_tx.is_closed() {
-        trace!("Event receiver was dropped, discarding SAP events.");
-        return false;
-    }
-
-    // the actor is the only sender, so the capacity cannot shrink in between
-    if event_tx.capacity() < events.len() {
-        if !*dropping_events {
-            warn!("Event receiver is not keeping up, dropping SAP events.");
-            *dropping_events = true;
+/// Delivers an event without waiting: a consumer that is slow or never reads events must
+/// not stall the actor, and with it the API and outgoing announcements. Returns whether
+/// the event was delivered.
+fn deliver_event(event_tx: &mpsc::Sender<Event>, dropping_events: &mut bool, event: Event) -> bool {
+    match event_tx.try_send(event) {
+        Ok(()) => {
+            if *dropping_events {
+                info!("Event receiver caught up, forwarding SAP events again.");
+                *dropping_events = false;
+            }
+            trace!("SAP event forwarded");
+            true
         }
-        return false;
-    }
-
-    for event in events {
-        if event_tx.try_send(event).is_err() {
-            return false;
+        Err(TrySendError::Full(_)) => {
+            if !*dropping_events {
+                warn!("Event receiver is not keeping up, holding back SAP events.");
+                *dropping_events = true;
+            }
+            false
+        }
+        Err(TrySendError::Closed(_)) => {
+            trace!("Event receiver was dropped, discarding SAP event.");
+            false
         }
     }
-
-    if *dropping_events {
-        info!("Event receiver caught up, forwarding SAP events again.");
-        *dropping_events = false;
-    }
-    trace!("SAP events forwarded");
-
-    true
 }
 
 async fn send_announcement(
@@ -1278,6 +1274,7 @@ a=mediaclk:direct=0
                     received.push(match event {
                         Event::SessionFound(sa) => ("found", sa.msg_id_hash),
                         Event::SessionLost(sa) => ("lost", sa.msg_id_hash),
+                        Event::SessionUpdated { current, .. } => ("updated", current.msg_id_hash),
                     });
                 }
                 assert_eq!(
