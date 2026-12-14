@@ -1,6 +1,6 @@
 [package]
 name = "sap-rs"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 authors = ["Michael Bachmann <mbachmann@bbmsoft.net>"]
 description = "A pure Rust implementation of the Session Announcement Protocol"
@@ -21,7 +21,12 @@ tracing = "0.1"
 
 [dev-dependencies]
 miette = { version = "7", features = ["fancy"] }
-tokio = { version = "1", features = ["fs", "rt-multi-thread", "signal", "test-util"] }
+tokio = { version = "1", features = [
+    "fs",
+    "rt-multi-thread",
+    "signal",
+    "test-util",
+] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 worterbuch-client = "1.6"
 
