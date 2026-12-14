@@ -54,7 +54,7 @@ use error::{Error, SapResult};
 use murmur3::murmur3_32;
 use sdp::SessionDescription;
 use session_cache::SessionCache;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -455,6 +455,9 @@ impl Sap {
     /// software on the host can do the same), and joins the SAP multicast group
     /// `239.255.255.255` on the interface's first IPv4 address that is neither loopback
     /// nor link-local. That address is also the originating source of all announcements.
+    /// If the interface's address changes while SAP is running (e.g. with a new DHCP lease after
+    /// the link was down), announcements are sent from the new address; while the interface has
+    /// no address, none are sent.
     ///
     /// Returns the handle for announcing sessions and the receiver for the [`Event`]s about
     /// sessions on the network. The receiver may be dropped if no events are needed.
@@ -474,20 +477,30 @@ impl Sap {
             IpAddr::V4(Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS)),
             DEFAULT_SAP_PORT,
         );
+        let name = iface_name.to_owned();
+        let source = InterfaceSource {
+            name: iface_name.to_owned(),
+            lookup: Box::new(move || get_iface_ipv4(&name)),
+            current: Some(iface_ip),
+        };
 
         Ok(Self::start(
             socket,
             IpAddr::V4(iface_ip),
             multicast_addr,
             config,
+            Some(source),
         ))
     }
 
+    /// `source` follows the address of the interface SAP runs on; without it, announcements are sent
+    /// from `originating_source`.
     fn start(
         socket: UdpSocket,
         originating_source: IpAddr,
         multicast_addr: SocketAddr,
         config: SapConfig,
+        source: Option<InterfaceSource>,
     ) -> (Self, mpsc::Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (msg_tx, msg_rx) = mpsc::channel(100);
@@ -499,6 +512,7 @@ impl Sap {
             IoLoop {
                 socket,
                 multicast_addr,
+                source,
                 socket_tx,
                 announce_rx,
                 _stopped: stopped_tx,
@@ -598,9 +612,57 @@ impl Sap {
     }
 }
 
+/// The network interface SAP runs on, whose address can change while SAP is running, e.g. when it gets a
+/// new DHCP lease after its link was down.
+struct InterfaceSource {
+    name: String,
+    /// Looks up the interface's current IPv4 address.
+    lookup: Box<dyn FnMut() -> Option<Ipv4Addr> + Send>,
+    /// The address announcements are sent from, `None` while the interface has none.
+    current: Option<Ipv4Addr>,
+}
+
+impl InterfaceSource {
+    /// The address to send announcements from, `None` if the interface has none. When the address has
+    /// changed, the socket is moved over to the new one.
+    fn update(&mut self, socket: &UdpSocket, multicast_addr: &SocketAddr) -> Option<Ipv4Addr> {
+        let address = (self.lookup)();
+        if address != self.current {
+            match address {
+                Some(ip) => {
+                    let socket = SockRef::from(socket);
+                    // the outgoing interface is selected by its address, which is gone
+                    if let Err(e) = socket.set_multicast_if_v4(&ip) {
+                        warn!("Could not send SAP announcements from {ip}: {e}");
+                    }
+                    // the membership may have been dropped together with the old address; where it
+                    // was kept, joining again fails, which is fine
+                    if let IpAddr::V4(group) = multicast_addr.ip()
+                        && let Err(e) = socket.join_multicast_v4(&group, &ip)
+                    {
+                        debug!("Could not join multicast group {group} on {ip} again: {e}");
+                    }
+                    info!(
+                        "Interface {} now has address {ip}, announcing sessions from it.",
+                        self.name
+                    );
+                }
+                None => warn!(
+                    "Interface {} has no IPv4 address, not announcing sessions until it has one again.",
+                    self.name
+                ),
+            }
+            self.current = address;
+        }
+        self.current
+    }
+}
+
 struct IoLoop {
     socket: UdpSocket,
     multicast_addr: SocketAddr,
+    /// `None` to send from the originating source the announcements were created with.
+    source: Option<InterfaceSource>,
     socket_tx: mpsc::Sender<Vec<u8>>,
     announce_rx: mpsc::Receiver<SessionAnnouncement>,
     /// dropped when the loop ends, which tells `Sap::stopped` that SAP has stopped
@@ -630,7 +692,15 @@ impl IoLoop {
                         sleep(RECV_ERROR_BACKOFF).await;
                     }
                 },
-                recv = self.announce_rx.recv() => if let Some(announcement) = recv {
+                recv = self.announce_rx.recv() => if let Some(mut announcement) = recv {
+                    if let Some(source) = &mut self.source {
+                        match source.update(&self.socket, &self.multicast_addr) {
+                            Some(ip) => announcement.originating_source = IpAddr::V4(ip),
+                            // nothing can be sent without an address; the announcement is repeated
+                            // at the next interval anyway
+                            None => continue,
+                        }
+                    }
                     // a failed announcement is repeated at the next interval anyway
                     if let Err(e) = send_announcement(&self.socket, &self.multicast_addr, &announcement).await {
                         warn!("Error sending SAP announcement {}: {e}", announcement.msg_id_hash);
@@ -982,7 +1052,7 @@ a=mediaclk:direct=0
         multicast_addr: SocketAddr,
         config: SapConfig,
     ) -> (Sap, mpsc::Receiver<Event>) {
-        Sap::start(socket, LOCALHOST, multicast_addr, config)
+        Sap::start(socket, LOCALHOST, multicast_addr, config, None)
     }
 
     const MINIMAL_SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.1.2\r\ns=x\r\nt=0 0\r\n";
@@ -1534,6 +1604,54 @@ a=mediaclk:direct=0
                 assert!(!announcement.deletion);
                 assert_eq!(announcement.originating_source, LOCALHOST);
             }
+        })
+        .await;
+    }
+
+    /// When the interface's address changes, announcements are sent from the new one; while it has
+    /// none, nothing is sent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn originating_source_follows_interface_address() {
+        run_test(async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+            let address = std::sync::Arc::new(std::sync::Mutex::new(Some(Ipv4Addr::LOCALHOST)));
+            let lookup_address = address.clone();
+            let source = InterfaceSource {
+                name: "test".to_owned(),
+                lookup: Box::new(move || *lookup_address.lock().unwrap()),
+                current: Some(Ipv4Addr::LOCALHOST),
+            };
+            let config = SapConfig {
+                announcement_interval: Duration::from_millis(100),
+                announcement_jitter: 0.2,
+                ..Default::default()
+            };
+            let (sap, _events) = Sap::start(
+                socket,
+                LOCALHOST,
+                peer.local_addr().unwrap(),
+                config,
+                Some(source),
+            );
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd).await.unwrap();
+
+            let first = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            assert_eq!(first.originating_source, LOCALHOST);
+
+            // the link goes down and the address is removed
+            *address.lock().unwrap() = None;
+            // one announcement may already be on its way
+            recv_sap(&peer, Duration::from_millis(150)).await;
+            assert!(recv_sap(&peer, Duration::from_millis(300)).await.is_none());
+
+            // a new address is assigned
+            let new_address = Ipv4Addr::new(127, 0, 0, 2);
+            *address.lock().unwrap() = Some(new_address);
+            let next = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            assert_eq!(next.originating_source, IpAddr::V4(new_address));
         })
         .await;
     }
