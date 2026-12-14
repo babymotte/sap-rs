@@ -55,9 +55,10 @@ pub enum Error {
     /// SAP is shutting down or has stopped, so it cannot handle the request.
     #[error("SAP is shutting down")]
     ShuttingDown,
-    /// The network interface does not exist, or has no IPv4 address that can be used for
-    /// SAP. Contains the interface name.
-    #[error("no IP address found for interface: {0}")]
+    /// The network interface does not exist. Contains the interface name. An interface without
+    /// an address is waited for instead; outside Linux, a missing interface cannot be told apart
+    /// from one without an address, so it is waited for as well.
+    #[error("network interface not found: {0}")]
     NoIpAddress(String),
 }
 

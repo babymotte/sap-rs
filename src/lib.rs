@@ -87,6 +87,13 @@ const EVENT_CHANNEL_CAPACITY: usize = 100;
 const SOCKET_CHANNEL_CAPACITY: usize = 100;
 const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const SESSION_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the address of the interface SAP runs on is checked, so that SAP starts working on it
+/// as soon as it has one, even while nothing is announced.
+const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How soon the multicast group is joined again while no announcement from another host has arrived,
+/// doubling up to [`MAX_REJOIN_INTERVAL`]. See [`InterfaceSource::rejoin_if_due`].
+const MIN_REJOIN_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_REJOIN_INTERVAL: Duration = Duration::from_secs(60);
 /// Large enough for any UDP datagram, so packets are never truncated. RFC 2974 recommends
 /// announcements of at most 1 KiB, but multi-stream AES67 descriptions often exceed that.
 const RECV_BUFFER_SIZE: usize = 65_536;
@@ -459,34 +466,40 @@ impl Sap {
     /// the link was down), announcements are sent from the new address; while the interface has
     /// no address, none are sent.
     ///
+    /// The interface does not need an address yet, e.g. while its cable is unplugged: SAP then
+    /// joins the multicast group, and starts discovering and announcing sessions, as soon as it
+    /// has one. Sessions can be announced in the meantime.
+    ///
     /// Returns the handle for announcing sessions and the receiver for the [`Event`]s about
     /// sessions on the network. The receiver may be dropped if no events are needed.
     ///
     /// # Errors
     ///
     /// - [`Error::InvalidConfig`] if `config` is invalid, see [`SapConfig`]
-    /// - [`Error::NoIpAddress`] if the interface does not exist or has no suitable IPv4 address
+    /// - [`Error::NoIpAddress`] if the interface does not exist (only detected on Linux while it
+    ///   has no address)
     /// - [`Error::IoError`] if the socket cannot be set up
     pub async fn new(
         iface_name: &str,
         config: SapConfig,
     ) -> SapResult<(Self, mpsc::Receiver<Event>)> {
         config.validate()?;
-        let (socket, iface_ip) = create_socket(iface_name).await?;
+        let (socket, iface_ip) = create_socket(iface_name)?;
         let multicast_addr = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS)),
             DEFAULT_SAP_PORT,
         );
         let name = iface_name.to_owned();
-        let source = InterfaceSource {
-            name: iface_name.to_owned(),
-            lookup: Box::new(move || get_iface_ipv4(&name)),
-            current: Some(iface_ip),
-        };
+        let source = InterfaceSource::new(
+            iface_name.to_owned(),
+            Box::new(move || get_iface_ipv4(&name)),
+            iface_ip,
+        );
 
         Ok(Self::start(
             socket,
-            IpAddr::V4(iface_ip),
+            // replaced by the interface's address when announcements are sent
+            IpAddr::V4(iface_ip.unwrap_or(Ipv4Addr::UNSPECIFIED)),
             multicast_addr,
             config,
             Some(source),
@@ -620,9 +633,77 @@ struct InterfaceSource {
     lookup: Box<dyn FnMut() -> Option<Ipv4Addr> + Send>,
     /// The address announcements are sent from, `None` while the interface has none.
     current: Option<Ipv4Addr>,
+    /// When to join the multicast group again, `None` once announcements from other hosts arrive.
+    next_rejoin: Option<Instant>,
+    rejoin_interval: Duration,
 }
 
 impl InterfaceSource {
+    fn new(
+        name: String,
+        lookup: Box<dyn FnMut() -> Option<Ipv4Addr> + Send>,
+        current: Option<Ipv4Addr>,
+    ) -> Self {
+        let mut source = Self {
+            name,
+            lookup,
+            current,
+            next_rejoin: None,
+            rejoin_interval: MIN_REJOIN_INTERVAL,
+        };
+        // the address may have been configured while the link was down, in which case the membership
+        // report sent when joining got lost
+        if current.is_some() {
+            source.schedule_rejoins();
+        }
+        source
+    }
+
+    fn schedule_rejoins(&mut self) {
+        self.rejoin_interval = MIN_REJOIN_INTERVAL;
+        self.next_rejoin = Some(Instant::now() + self.rejoin_interval);
+    }
+
+    /// Joining a multicast group sends a membership report, which a switch with IGMP snooping needs to
+    /// forward the group to the interface. When the link is down or has only just come up (e.g. while
+    /// the switch port is not forwarding yet), the report is lost, and the switch only learns about the
+    /// membership from the next query of the network's querier, which may be minutes away or never come.
+    /// So until an announcement from another host shows that the group is received, it is joined again
+    /// every now and then. Leaving it first makes the kernel send a new report.
+    fn rejoin_if_due(&mut self, socket: &UdpSocket, multicast_addr: &SocketAddr) {
+        let (Some(ip), Some(due), IpAddr::V4(group)) =
+            (self.current, self.next_rejoin, multicast_addr.ip())
+        else {
+            return;
+        };
+        let now = Instant::now();
+        if now < due {
+            return;
+        }
+        let socket = SockRef::from(socket);
+        socket.leave_multicast_v4(&group, &ip).ok();
+        match socket.join_multicast_v4(&group, &ip) {
+            Ok(()) => debug!(
+                "No SAP announcements received on interface {} yet, joined multicast group {group} again.",
+                self.name
+            ),
+            Err(e) => warn!(
+                "Could not join multicast group {group} on interface {} again: {e}",
+                self.name
+            ),
+        }
+        self.rejoin_interval = (self.rejoin_interval * 2).min(MAX_REJOIN_INTERVAL);
+        self.next_rejoin = Some(now + self.rejoin_interval);
+    }
+
+    /// A packet from another host shows that the multicast group is received.
+    fn received_from(&mut self, sender: IpAddr) {
+        if self.next_rejoin.is_some() && self.current.is_some_and(|ip| sender != IpAddr::V4(ip)) {
+            debug!("Receiving SAP announcements on interface {}.", self.name);
+            self.next_rejoin = None;
+        }
+    }
+
     /// The address to send announcements from, `None` if the interface has none. When the address has
     /// changed, the socket is moved over to the new one.
     fn update(&mut self, socket: &UdpSocket, multicast_addr: &SocketAddr) -> Option<Ipv4Addr> {
@@ -646,6 +727,7 @@ impl InterfaceSource {
                         "Interface {} now has address {ip}, announcing sessions from it.",
                         self.name
                     );
+                    self.schedule_rejoins();
                 }
                 None => warn!(
                     "Interface {} has no IPv4 address, not announcing sessions until it has one again.",
@@ -672,20 +754,35 @@ impl IoLoop {
     async fn io_loop(mut self) {
         // on the heap, to keep the size of this future small
         let mut buf = vec![0; RECV_BUFFER_SIZE];
+        let mut address_check = interval(ADDRESS_CHECK_INTERVAL);
+        address_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             select! {
+                // joins the multicast group once the interface has an address, also while nothing is
+                // announced
+                _ = address_check.tick(), if self.source.is_some() => {
+                    if let Some(source) = &mut self.source {
+                        source.update(&self.socket, &self.multicast_addr);
+                        source.rejoin_if_due(&self.socket, &self.multicast_addr);
+                    }
+                },
                 // IO errors are logged, never returned: a transient network problem must not
                 // end the loop, which would stop SAP
-                recv = self.socket.recv(&mut buf) => match recv {
-                    // never await the actor here, so receiving cannot hold up sending
-                    Ok(len) => match self.socket_tx.try_send(buf[..len].to_vec()) {
-                        Ok(()) => (),
-                        Err(TrySendError::Full(_)) => warn!("SAP actor is not keeping up, dropping received packet."),
-                        // the actor is gone, but announcement tasks may still have
-                        // deletions to send: keep going until announce_rx is closed
-                        Err(TrySendError::Closed(_)) => trace!("SAP actor stopped, discarding received packet."),
-                    },
+                recv = self.socket.recv_from(&mut buf) => match recv {
+                    Ok((len, sender)) => {
+                        if let Some(source) = &mut self.source {
+                            source.received_from(sender.ip());
+                        }
+                        // never await the actor here, so receiving cannot hold up sending
+                        match self.socket_tx.try_send(buf[..len].to_vec()) {
+                            Ok(()) => (),
+                            Err(TrySendError::Full(_)) => warn!("SAP actor is not keeping up, dropping received packet."),
+                            // the actor is gone, but announcement tasks may still have
+                            // deletions to send: keep going until announce_rx is closed
+                            Err(TrySendError::Closed(_)) => trace!("SAP actor stopped, discarding received packet."),
+                        }
+                    }
                     Err(e) => {
                         warn!("Error receiving SAP packet: {e}");
                         // avoid spinning if the error persists
@@ -945,25 +1042,53 @@ fn get_iface_ipv4(iface_name: &str) -> Option<Ipv4Addr> {
     None
 }
 
-/// Creates the SAP socket on the given interface and returns it along with the
-/// interface's IPv4 address.
-async fn create_socket(iface_name: &str) -> SapResult<(UdpSocket, Ipv4Addr)> {
+/// Whether a network interface exists. Only Linux can tell this for an interface without an address;
+/// elsewhere such an interface is assumed to exist.
+fn interface_exists(iface_name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // unlike /sys/class/net, this lists the interfaces of the process's network namespace
+        std::fs::read_to_string("/proc/self/net/dev").is_ok_and(|dev| {
+            dev.lines()
+                .filter_map(|line| line.split_once(':'))
+                .any(|(name, _)| name.trim() == iface_name)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = iface_name;
+        true
+    }
+}
+
+/// Creates the SAP socket on the given interface and returns it along with the interface's IPv4
+/// address. Without an address, e.g. while the interface's link is down, the socket only joins the
+/// multicast group once the interface has one, see [`InterfaceSource::update`].
+fn create_socket(iface_name: &str) -> SapResult<(UdpSocket, Option<Ipv4Addr>)> {
     let multicast_addr = Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS);
-    let iface_ip =
-        get_iface_ipv4(iface_name).ok_or_else(|| Error::NoIpAddress(iface_name.to_owned()))?;
+    let iface_ip = get_iface_ipv4(iface_name);
+    if iface_ip.is_none() && !interface_exists(iface_name) {
+        return Err(Error::NoIpAddress(iface_name.to_owned()));
+    }
     let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_SAP_PORT);
 
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SockAddr::from(local_addr))?;
-    socket.join_multicast_v4(&multicast_addr, &iface_ip)?;
-    socket.set_multicast_if_v4(&iface_ip)?;
-
-    info!(
-        "SAP socket joined multicast group {} on interface {} with IP {}.",
-        multicast_addr, iface_name, iface_ip
-    );
+    match iface_ip {
+        Some(iface_ip) => {
+            socket.join_multicast_v4(&multicast_addr, &iface_ip)?;
+            socket.set_multicast_if_v4(&iface_ip)?;
+            info!(
+                "SAP socket joined multicast group {} on interface {} with IP {}.",
+                multicast_addr, iface_name, iface_ip
+            );
+        }
+        None => info!(
+            "Interface {iface_name} has no IPv4 address yet, SAP starts working on it once it has one."
+        ),
+    }
 
     let socket = UdpSocket::from_std(socket.into())?;
 
@@ -1618,11 +1743,11 @@ a=mediaclk:direct=0
 
             let address = std::sync::Arc::new(std::sync::Mutex::new(Some(Ipv4Addr::LOCALHOST)));
             let lookup_address = address.clone();
-            let source = InterfaceSource {
-                name: "test".to_owned(),
-                lookup: Box::new(move || *lookup_address.lock().unwrap()),
-                current: Some(Ipv4Addr::LOCALHOST),
-            };
+            let source = InterfaceSource::new(
+                "test".to_owned(),
+                Box::new(move || *lookup_address.lock().unwrap()),
+                Some(Ipv4Addr::LOCALHOST),
+            );
             let config = SapConfig {
                 announcement_interval: Duration::from_millis(100),
                 announcement_jitter: 0.2,
@@ -1654,6 +1779,176 @@ a=mediaclk:direct=0
             assert_eq!(next.originating_source, IpAddr::V4(new_address));
         })
         .await;
+    }
+
+    /// SAP started on an interface without an address checks for one regularly, even while
+    /// nothing is announced, and announces once it has one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn announcements_start_once_the_interface_has_an_address() {
+        run_test(async move {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+            let address = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (lookup_address, lookup_count) = (address.clone(), lookups.clone());
+            let source = InterfaceSource::new(
+                "test".to_owned(),
+                Box::new(move || {
+                    lookup_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    *lookup_address.lock().unwrap()
+                }),
+                None,
+            );
+            let config = SapConfig {
+                announcement_interval: Duration::from_millis(100),
+                announcement_jitter: 0.2,
+                ..Default::default()
+            };
+            let (sap, _events) = Sap::start(
+                socket,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                peer.local_addr().unwrap(),
+                config,
+                Some(source),
+            );
+
+            // nothing announced yet, the address is checked anyway
+            sleep(ADDRESS_CHECK_INTERVAL + Duration::from_millis(200)).await;
+            assert!(lookups.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+
+            // announcing without an address sends nothing
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            sap.announce_session(sd).await.unwrap();
+            assert!(recv_sap(&peer, Duration::from_millis(300)).await.is_none());
+
+            *address.lock().unwrap() = Some(Ipv4Addr::LOCALHOST);
+            let first = recv_sap(&peer, Duration::from_secs(1)).await.unwrap();
+            assert_eq!(first.originating_source, LOCALHOST);
+        })
+        .await;
+    }
+
+    /// The group is joined again with growing intervals until an announcement from another host arrives.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn multicast_group_is_joined_again_until_announcements_arrive() {
+        let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let multicast_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS)),
+            socket.local_addr().unwrap().port(),
+        );
+        let mut source = InterfaceSource::new(
+            "test".to_owned(),
+            Box::new(|| Some(Ipv4Addr::LOCALHOST)),
+            Some(Ipv4Addr::LOCALHOST),
+        );
+        let start = Instant::now();
+        assert_eq!(source.next_rejoin, Some(start + MIN_REJOIN_INTERVAL));
+
+        // not due yet
+        source.rejoin_if_due(&socket, &multicast_addr);
+        assert_eq!(source.next_rejoin, Some(start + MIN_REJOIN_INTERVAL));
+
+        sleep(MIN_REJOIN_INTERVAL).await;
+        source.rejoin_if_due(&socket, &multicast_addr);
+        let now = Instant::now();
+        assert_eq!(source.next_rejoin, Some(now + 2 * MIN_REJOIN_INTERVAL));
+
+        // own announcements come back through the loopback, they do not count
+        source.received_from(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(source.next_rejoin.is_some());
+
+        source.received_from(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)));
+        assert_eq!(source.next_rejoin, None);
+        sleep(MAX_REJOIN_INTERVAL).await;
+        source.rejoin_if_due(&socket, &multicast_addr);
+        assert_eq!(source.next_rejoin, None);
+    }
+
+    /// The interval between joins grows up to its maximum.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn multicast_group_is_joined_again_at_most_every_rejoin_interval() {
+        let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let multicast_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS)),
+            socket.local_addr().unwrap().port(),
+        );
+        let mut source = InterfaceSource::new(
+            "test".to_owned(),
+            Box::new(|| Some(Ipv4Addr::LOCALHOST)),
+            Some(Ipv4Addr::LOCALHOST),
+        );
+        for _ in 0..10 {
+            sleep(MAX_REJOIN_INTERVAL).await;
+            source.rejoin_if_due(&socket, &multicast_addr);
+        }
+        assert_eq!(source.rejoin_interval, MAX_REJOIN_INTERVAL);
+    }
+
+    /// SAP started on an interface without an address discovers sessions once it has one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sessions_are_discovered_once_the_interface_has_an_address() {
+        run_test(async move {
+            let group = Ipv4Addr::from(DEFAULT_MULTICAST_ADDRESS);
+            // bound like the socket of `create_socket`, on a free port
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            socket.set_reuse_address(true).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
+                .bind(&SockAddr::from(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    0,
+                )))
+                .unwrap();
+            let socket = UdpSocket::from_std(socket.into()).unwrap();
+            let multicast_addr =
+                SocketAddr::new(IpAddr::V4(group), socket.local_addr().unwrap().port());
+
+            let address = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let lookup_address = address.clone();
+            let source = InterfaceSource::new(
+                "test".to_owned(),
+                Box::new(move || *lookup_address.lock().unwrap()),
+                None,
+            );
+            let (_sap, mut events) = Sap::start(
+                socket,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                multicast_addr,
+                SapConfig::default(),
+                Some(source),
+            );
+
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            SockRef::from(&peer)
+                .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
+                .unwrap();
+            SockRef::from(&peer).set_multicast_loop_v4(true).unwrap();
+            let sd = SessionDescription::unmarshal(&mut Cursor::new(MINIMAL_SDP)).unwrap();
+            let packet = encode_sap(&SessionAnnouncement::new(sd, LOCALHOST)).unwrap();
+
+            *address.lock().unwrap() = Some(Ipv4Addr::LOCALHOST);
+            sleep(ADDRESS_CHECK_INTERVAL + Duration::from_millis(200)).await;
+
+            peer.send_to(&packet, multicast_addr).await.unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("session discovered");
+            assert!(matches!(event, Some(Event::SessionFound(_))));
+        })
+        .await;
+    }
+
+    /// An interface that does not exist is rejected; one without an address is waited for.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn sap_needs_an_existing_interface() {
+        assert!(matches!(
+            Sap::new("no-such-if0", SapConfig::default()).await,
+            Err(Error::NoIpAddress(_))
+        ));
+        assert!(!interface_exists("../lo"));
+        assert!(interface_exists("lo"));
     }
 
     /// Requests to a SAP instance that has stopped fail with `ShuttingDown`.
