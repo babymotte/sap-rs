@@ -460,8 +460,9 @@ impl Sap {
     ///
     /// Binds a UDP socket to port 9875 on all addresses (with `SO_REUSEADDR`, so other SAP
     /// software on the host can do the same), and joins the SAP multicast group
-    /// `239.255.255.255` on the interface's first IPv4 address that is neither loopback
-    /// nor link-local. That address is also the originating source of all announcements.
+    /// `239.255.255.255` on the interface's first IPv4 address that is not loopback.
+    /// Link-local addresses (`169.254.0.0/16`) are only used if the interface has no other.
+    /// The chosen address is also the originating source of all announcements.
     /// If the interface's address changes while SAP is running (e.g. with a new DHCP lease after
     /// the link was down), announcements are sent from the new address; while the interface has
     /// no address, none are sent.
@@ -1029,17 +1030,31 @@ fn nonzero_hash(hash: u32) -> u16 {
 }
 
 fn get_iface_ipv4(iface_name: &str) -> Option<Ipv4Addr> {
-    for iface in if_addrs::get_if_addrs().ok()? {
-        if iface.name == iface_name
-            && let IpAddr::V4(addr) = iface.addr.ip()
-            && !addr.is_loopback()
-            && !addr.is_link_local()
-            && !addr.is_broadcast()
-        {
+    let addrs = if_addrs::get_if_addrs()
+        .ok()?
+        .into_iter()
+        .filter(|iface| iface.name == iface_name)
+        .filter_map(|iface| match iface.addr.ip() {
+            IpAddr::V4(addr) => Some(addr),
+            IpAddr::V6(_) => None,
+        });
+    select_ipv4(addrs)
+}
+
+/// Picks the first usable address, falling back to the first link-local one if there is no
+/// other.
+fn select_ipv4(addrs: impl IntoIterator<Item = Ipv4Addr>) -> Option<Ipv4Addr> {
+    let mut link_local = None;
+    for addr in addrs {
+        if addr.is_loopback() || addr.is_broadcast() {
+            continue;
+        }
+        if !addr.is_link_local() {
             return Some(addr);
         }
+        link_local.get_or_insert(addr);
     }
-    None
+    link_local
 }
 
 /// Whether a network interface exists. Only Linux can tell this for an interface without an address;
@@ -1462,6 +1477,23 @@ a=mediaclk:direct=0
             assert_eq!(deletion.msg_id_hash, announcement.msg_id_hash);
         })
         .await;
+    }
+
+    #[test]
+    fn link_local_address_is_only_a_fallback() {
+        let loopback = Ipv4Addr::LOCALHOST;
+        let link_local = Ipv4Addr::new(169, 254, 24, 15);
+        let other_link_local = Ipv4Addr::new(169, 254, 1, 1);
+        let routable = Ipv4Addr::new(192, 168, 1, 2);
+
+        assert_eq!(select_ipv4([link_local, routable]), Some(routable));
+        assert_eq!(select_ipv4([routable, link_local]), Some(routable));
+        assert_eq!(
+            select_ipv4([loopback, link_local, other_link_local]),
+            Some(link_local)
+        );
+        assert_eq!(select_ipv4([loopback]), None);
+        assert_eq!(select_ipv4([]), None);
     }
 
     fn ipv4_packet(header: u8, payload: &[u8]) -> Vec<u8> {
